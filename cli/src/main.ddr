@@ -1,4 +1,4 @@
-// Prisma CLI — Compile .prisma shaders to SPIR-V 1.3 (.spv), SPIR-V assembly, or Apple Metal (.metal).
+// Prisma CLI — Compile .prisma shaders to SPIR-V 1.3 (.spv), SPIR-V assembly, Apple Metal (.metal), or WebGPU (.wgsl).
 
 capability filesystem, stdio
 
@@ -6,9 +6,9 @@ import prisma
 import sys
 
 fn usage() {
-    print("prisma — Pure-Dunder Cross-Target GPU Shader Compiler (SPIR-V 1.3 + Metal MSL)")
+    print("prisma — Pure-Dunder Cross-Target GPU Shader Compiler (SPIR-V 1.3 + Metal MSL + WebGPU WGSL)")
     print("Usage:")
-    print("  prisma-cli --target <spv|spv-asm|msl> [--entry <name>] <input.prisma> [-o <output>]")
+    print("  prisma-cli --target <spv|spv-asm|msl|wgsl> [--entry <name>] <input.prisma> [-o <output>]")
     print("  prisma-cli --entries <input.prisma>")
 }
 
@@ -35,7 +35,7 @@ fn main() -> i32 {
             list_entries = true
         } else if a == "--target" || a == "-t" {
             if i + 1 >= argc {
-                _ := sys.eprint("error: --target requires an argument (spv, spv-asm, msl)")
+                _ := sys.eprint("error: --target requires an argument (spv, spv-asm, msl, wgsl)")
                 return 2
             }
             i += 1
@@ -109,6 +109,25 @@ fn main() -> i32 {
         return 0
     }
 
+    if target == "wgsl" {
+        wgsl := match prisma.compile_wgsl(src) {
+            .Ok(s) => s,
+            .Err(e) => { _ := sys.eprint(f"error: {e}"); return 1 },
+        }
+        if output_path.len > 0 {
+            mut bytes: []u8 = []
+            for bi in 0..i32(wgsl.len) { bytes.push(wgsl[bi]) }
+            match sys.write_bytes(output_path.clone(), &bytes) {
+                .Ok(_) => {},
+                .Err(e) => { _ := sys.eprint(f"error: write failed: {e}"); return 1 },
+            }
+            print(f"wrote {bytes.len} bytes -> {output_path}")
+        } else {
+            print(wgsl)
+        }
+        return 0
+    }
+
     if target == "spv" || target == "spv-asm" {
         words := match prisma.compile_spirv(src, entry.clone()) {
             .Ok(w) => w,
@@ -145,6 +164,6 @@ fn main() -> i32 {
         return 0
     }
 
-    _ := sys.eprint(f"error: unknown target '{target}' (expected spv, spv-asm, or msl)")
+    _ := sys.eprint(f"error: unknown target '{target}' (expected spv, spv-asm, msl, or wgsl)")
     2
 }

@@ -1,0 +1,1508 @@
+// WebGPU Shading Language (WGSL 1.0) Backend for Prisma.
+// Emits clean, self-contained, spec-compliant WGSL 1.0 source from a typed ir.Module.
+// 100% safe Dunder — zero unsafe code.
+
+import .ast as ast
+import .ir as ir
+import .token as tok
+
+struct StructRoles {
+    used_as_vs_in: []bool,
+    used_as_vs_out: []bool,
+    used_as_fs_in: []bool,
+    used_as_fs_out: []bool,
+}
+
+struct WgslEmitter {
+    out: string,
+    indent: i32,
+    local_names: []string,
+}
+
+impl WgslEmitter {
+    fn new() -> Self {
+        Self {
+            out: "",
+            indent: 0,
+            local_names: [],
+        }
+    }
+
+    fn write(&mut self, s: string) {
+        self.out = self.out + s
+    }
+
+    fn write_indent(&mut self) {
+        for _ in 0..self.indent {
+            self.out = self.out + "    "
+        }
+    }
+
+    fn writeln(&mut self, s: string) {
+        self.write_indent()
+        self.out = self.out + s + "\n"
+    }
+
+    fn write_blank(&mut self) {
+        self.out = self.out + "\n"
+    }
+}
+
+fn classify_structs(m: &ir.Module) -> StructRoles {
+    n := i32(m.structs.len)
+    mut vs_in: []bool = []
+    mut vs_out: []bool = []
+    mut fs_in: []bool = []
+    mut fs_out: []bool = []
+    for _ in 0..n {
+        vs_in.push(false)
+        vs_out.push(false)
+        fs_in.push(false)
+        fs_out.push(false)
+    }
+    for fi in 0..i32(m.funcs.len) {
+        f := &m.funcs[fi]
+        if !f.is_entry { continue }
+        for pi in 0..f.param_count {
+            pty := f.locals[pi].ty
+            if pty >= 0 && pty < i32(m.types.len) && m.types[pty].kind == .Struct {
+                sid := m.types[pty].struct_id
+                if sid >= 0 && sid < n {
+                    if f.stage == .Vertex {
+                        vs_in[sid] = true
+                    } else if f.stage == .Fragment {
+                        fs_in[sid] = true
+                    }
+                }
+            }
+        }
+        rty := f.ret_ty
+        if rty >= 0 && rty < i32(m.types.len) && m.types[rty].kind == .Struct {
+            sid := m.types[rty].struct_id
+            if sid >= 0 && sid < n {
+                if f.stage == .Vertex {
+                    vs_out[sid] = true
+                } else if f.stage == .Fragment {
+                    fs_out[sid] = true
+                }
+            }
+        }
+    }
+    StructRoles {
+        used_as_vs_in: move vs_in,
+        used_as_vs_out: move vs_out,
+        used_as_fs_in: move fs_in,
+        used_as_fs_out: move fs_out,
+    }
+}
+
+fn is_integer_or_int_vec(m: &ir.Module, ty: ir.TypeId) -> bool {
+    if ty < 0 || ty >= i32(m.types.len) { return false }
+    t := &m.types[ty]
+    match t.kind {
+        .I32 | .U32 => true,
+        .Vector => t.elem_ty == ir.TY_I32 || t.elem_ty == ir.TY_U32,
+        _ => false,
+    }
+}
+
+fn wgsl_type(m: &ir.Module, ty: ir.TypeId) -> Result<string, string> {
+    if ty < 0 || ty >= i32(m.types.len) {
+        return .Err(f"wgsl_emit: invalid type id {ty}")
+    }
+    t := &m.types[ty]
+    match t.kind {
+        .Void => .Ok(""),
+        .Bool => .Ok("bool"),
+        .I32 => .Ok("i32"),
+        .U32 => .Ok("u32"),
+        .F32 => .Ok("f32"),
+        .Vector => {
+            elem := if t.elem_ty == ir.TY_I32 {
+                "i32"
+            } else if t.elem_ty == ir.TY_U32 {
+                "u32"
+            } else if t.elem_ty == ir.TY_BOOL {
+                "bool"
+            } else {
+                "f32"
+            }
+            s := f"vec{t.count}<{elem}>"
+            .Ok(s)
+        },
+        .Matrix => {
+            s := f"mat{t.count}x{t.count}<f32>"
+            .Ok(s)
+        },
+        .Struct => {
+            if t.struct_id < 0 || t.struct_id >= i32(m.structs.len) {
+                return .Err(f"wgsl_emit: invalid struct id {t.struct_id}")
+            }
+            s := m.structs[t.struct_id].name.clone()
+            .Ok(s)
+        },
+        .FixedArray => {
+            elem := wgsl_type(m, t.elem_ty)?
+            s := f"array<{elem}, {t.count}>"
+            .Ok(s)
+        },
+        .RuntimeArray => {
+            elem := wgsl_type(m, t.elem_ty)?
+            s := f"array<{elem}>"
+            .Ok(s)
+        },
+        .Texture2D => .Ok("texture_2d<f32>"),
+        .Sampler => .Ok("sampler"),
+        .StorageTex2D => .Ok("texture_storage_2d<rgba8unorm, read_write>"),
+    }
+}
+
+fn format_float(val: f64) -> string {
+    s := f"{val}"
+    mut has_dot_or_exp := false
+    mut ends_with_dot := false
+    bytes := s.bytes()
+    n := i32(bytes.len)
+    for i in 0..n {
+        b := bytes[i]
+        if b == 46 { // '.'
+            has_dot_or_exp = true
+            ends_with_dot = (i == n - 1)
+        } else if b == 101 || b == 69 { // 'e' or 'E'
+            has_dot_or_exp = true
+            ends_with_dot = false
+        }
+    }
+    if ends_with_dot {
+        return s + "0"
+    }
+    if !has_dot_or_exp {
+        return s + ".0"
+    }
+    s
+}
+
+fn format_int(val: i64, ty: ir.TypeId) -> string {
+    if ty == ir.TY_U32 {
+        return f"{val}u"
+    }
+    if val == -2147483648 {
+        return "(-2147483647i - 1i)"
+    }
+    f"{val}"
+}
+
+fn builtin_attr(b: ast.BuiltinKind) -> string {
+    match b {
+        .Position => "@builtin(position)",
+        .FragCoord => "@builtin(position)",
+        .FrontFacing => "@builtin(front_facing)",
+        .VertexIndex => "@builtin(vertex_index)",
+        .InstanceIndex => "@builtin(instance_index)",
+        .GlobalInvocationId => "@builtin(global_invocation_id)",
+        .LocalInvocationId => "@builtin(local_invocation_id)",
+        .WorkgroupId => "@builtin(workgroup_id)",
+        .NumWorkgroups => "@builtin(num_workgroups)",
+        .None => "",
+    }
+}
+
+fn swizzle_char(c: i32) -> string {
+    if c == 0 { return "x" }
+    if c == 1 { return "y" }
+    if c == 2 { return "z" }
+    "w"
+}
+
+fn emit_expr(em: &WgslEmitter, m: &ir.Module, fi: i32, eid: ir.IrExprId) -> Result<string, string> {
+    if eid == ir.INVALID_ID || eid < 0 || eid >= i32(m.exprs.len) {
+        return .Err(f"wgsl_emit: invalid expr id {eid}")
+    }
+    e := &m.exprs[eid]
+    match e.kind {
+        .IntLit => {
+            s := format_int(e.int_val, e.ty)
+            .Ok(s)
+        },
+        .FloatLit => {
+            s := format_float(e.float_val)
+            .Ok(s)
+        },
+        .BoolLit => {
+            if e.bool_val { .Ok("true") } else { .Ok("false") }
+        },
+        .LocalRef => {
+            if e.local_id < 0 || e.local_id >= i32(em.local_names.len) {
+                return .Err(f"wgsl_emit: invalid local id {e.local_id}")
+            }
+            s := em.local_names[e.local_id].clone()
+            .Ok(s)
+        },
+        .GlobalRef => {
+            if e.global_id < 0 || e.global_id >= i32(m.globals.len) {
+                return .Err(f"wgsl_emit: invalid global id {e.global_id}")
+            }
+            s := m.globals[e.global_id].name.clone()
+            .Ok(s)
+        },
+        .Unary => {
+            inner := emit_expr(em, m, fi, e.lhs)?
+            op := match e.unary_op {
+                .Neg => "-",
+                .Not => "!",
+                .BitNot => "~",
+            }
+            s := f"({op}{inner})"
+            .Ok(s)
+        },
+        .Binary => {
+            lhs := emit_expr(em, m, fi, e.lhs)?
+            mut rhs := emit_expr(em, m, fi, e.rhs)?
+            // In WGSL, shift counts for << and >> must be u32 or vecN<u32>.
+            if e.bin_op == .Shl || e.bin_op == .Shr {
+                rty := m.exprs[e.rhs].ty
+                if rty == ir.TY_I32 {
+                    rhs = f"u32({rhs})"
+                } else if rty == ir.TY_IVEC2 {
+                    rhs = f"vec2<u32>({rhs})"
+                } else if rty == ir.TY_IVEC3 {
+                    rhs = f"vec3<u32>({rhs})"
+                } else if rty == ir.TY_IVEC4 {
+                    rhs = f"vec4<u32>({rhs})"
+                }
+            }
+            op := match e.bin_op {
+                .Add => "+",
+                .Sub => "-",
+                .Mul => "*",
+                .Div => "/",
+                .Mod => "%",
+                .Eq => "==",
+                .NotEq => "!=",
+                .Lt => "<",
+                .LtEq => "<=",
+                .Gt => ">",
+                .GtEq => ">=",
+                .LogAnd => "&&",
+                .LogOr => "||",
+                .BitAnd => "&",
+                .BitOr => "|",
+                .BitXor => "^",
+                .Shl => "<<",
+                .Shr => ">>",
+            }
+            s := f"({lhs} {op} {rhs})"
+            .Ok(s)
+        },
+        .Cast => {
+            tname := wgsl_type(m, e.ty)?
+            inner := emit_expr(em, m, fi, e.lhs)?
+            s := f"{tname}({inner})"
+            .Ok(s)
+        },
+        .Construct => {
+            t := &m.types[e.ty]
+            // WGSL does not support 1-arg scalar diagonal matrix construction matN(s);
+            // expand to column vectors.
+            if t.kind == .Matrix && i32(e.args.len) == 1 && m.exprs[e.args[0]].ty == ir.TY_F32 {
+                s_val := emit_expr(em, m, fi, e.args[0])?
+                n := t.count
+                tname := wgsl_type(m, e.ty)?
+                mut cols := ""
+                for c in 0..n {
+                    if c > 0 { cols = cols + ", " }
+                    mut elems := ""
+                    for r in 0..n {
+                        if r > 0 { elems = elems + ", " }
+                        if r == c {
+                            elems = elems + s_val
+                        } else {
+                            elems = elems + "0.0"
+                        }
+                    }
+                    cols = cols + f"vec{n}<f32>({elems})"
+                }
+                res := f"{tname}({cols})"
+                return .Ok(res)
+            }
+            mut args_str := ""
+            for i in 0..i32(e.args.len) {
+                if i > 0 { args_str = args_str + ", " }
+                a := emit_expr(em, m, fi, e.args[i])?
+                args_str = args_str + a
+            }
+            tname := wgsl_type(m, e.ty)?
+            s := f"{tname}({args_str})"
+            .Ok(s)
+        },
+        .Swizzle => {
+            base := emit_expr(em, m, fi, e.lhs)?
+            mut sw := ""
+            if e.swizzle_len >= 1 { sw = sw + swizzle_char(e.sw0) }
+            if e.swizzle_len >= 2 { sw = sw + swizzle_char(e.sw1) }
+            if e.swizzle_len >= 3 { sw = sw + swizzle_char(e.sw2) }
+            if e.swizzle_len >= 4 { sw = sw + swizzle_char(e.sw3) }
+            s := f"{base}.{sw}"
+            .Ok(s)
+        },
+        .FieldAccess => {
+            base := emit_expr(em, m, fi, e.lhs)?
+            lhs_ty := m.exprs[e.lhs].ty
+            if lhs_ty < 0 || lhs_ty >= i32(m.types.len) || m.types[lhs_ty].kind != .Struct {
+                return .Err(f"wgsl_emit: field access on non-struct type {lhs_ty}")
+            }
+            sid := m.types[lhs_ty].struct_id
+            st := &m.structs[sid]
+            if e.field_idx < 0 || e.field_idx >= i32(st.fields.len) {
+                return .Err(f"wgsl_emit: invalid field index {e.field_idx} on struct {st.name}")
+            }
+            fname := st.fields[e.field_idx].name.clone()
+            s := f"{base}.{fname}"
+            .Ok(s)
+        },
+        .IndexAccess => {
+            base := emit_expr(em, m, fi, e.lhs)?
+            idx := emit_expr(em, m, fi, e.rhs)?
+            s := f"{base}[{idx}]"
+            .Ok(s)
+        },
+        .CallUser => {
+            if e.func_id < 0 || e.func_id >= i32(m.funcs.len) {
+                return .Err(f"wgsl_emit: invalid callee func id {e.func_id}")
+            }
+            callee := &m.funcs[e.func_id]
+            mut args_str := ""
+            for i in 0..i32(e.args.len) {
+                if i > 0 { args_str = args_str + ", " }
+                a := emit_expr(em, m, fi, e.args[i])?
+                args_str = args_str + a
+            }
+            s := f"{callee.name}({args_str})"
+            .Ok(s)
+        },
+        .CallBuiltin => {
+            emit_builtin_call(em, m, fi, e)
+        },
+        .SelectExpr => {
+            // WGSL select(false_val, true_val, cond) has reversed argument order vs cond ? a : b!
+            cond := emit_expr(em, m, fi, e.lhs)?
+            tval := emit_expr(em, m, fi, e.rhs)?
+            fval := emit_expr(em, m, fi, e.extra)?
+            s := f"select({fval}, {tval}, {cond})"
+            .Ok(s)
+        },
+    }
+}
+
+fn emit_builtin_call(em: &WgslEmitter, m: &ir.Module, fi: i32, e: &ir.IrExpr) -> Result<string, string> {
+    mut args: []string = []
+    for i in 0..i32(e.args.len) {
+        a := emit_expr(em, m, fi, e.args[i])?
+        args.push(move a)
+    }
+    match e.builtin_fn {
+        .Sample => {
+            if args.len < 3 { return .Err("wgsl_emit: sample requires 3 args") }
+            s := f"textureSample({args[0]}, {args[1]}, {args[2]})"
+            return .Ok(s)
+        },
+        .SampleLod => {
+            if args.len < 4 { return .Err("wgsl_emit: sample_lod requires 4 args") }
+            s := f"textureSampleLevel({args[0]}, {args[1]}, {args[2]}, {args[3]})"
+            return .Ok(s)
+        },
+        .TexLoad => {
+            if args.len < 2 { return .Err("wgsl_emit: tex_load requires 2 args") }
+            tex_ty := m.exprs[e.args[0]].ty
+            if tex_ty >= 0 && tex_ty < i32(m.types.len) && m.types[tex_ty].kind == .StorageTex2D {
+                s := f"textureLoad({args[0]}, {args[1]})"
+                return .Ok(s)
+            }
+            s := f"textureLoad({args[0]}, {args[1]}, 0)"
+            return .Ok(s)
+        },
+        .TexStore => {
+            if args.len < 3 { return .Err("wgsl_emit: tex_store requires 3 args") }
+            s := f"textureStore({args[0]}, {args[1]}, {args[2]})"
+            return .Ok(s)
+        },
+        .TexSize => {
+            if args.len < 1 { return .Err("wgsl_emit: tex_size requires 1 arg") }
+            s := f"textureDimensions({args[0]})"
+            return .Ok(s)
+        },
+        .ArrayLen => {
+            if args.len < 1 { return .Err("wgsl_emit: array_len requires 1 arg") }
+            s := f"arrayLength(&{args[0]})"
+            return .Ok(s)
+        },
+        .Select => {
+            if args.len < 3 { return .Err("wgsl_emit: select requires 3 args") }
+            // Prisma select(cond, a, b) -> WGSL select(b, a, cond)
+            s := f"select({args[2]}, {args[1]}, {args[0]})"
+            return .Ok(s)
+        },
+        _ => {},
+    }
+
+    fname := match e.builtin_fn {
+        .Abs => "abs",
+        .Sign => "sign",
+        .Floor => "floor",
+        .Ceil => "ceil",
+        .Round => "round",
+        .Trunc => "trunc",
+        .Fract => "fract",
+        .Min => "min",
+        .Max => "max",
+        .Clamp => "clamp",
+        .Mix => "mix",
+        .Step => "step",
+        .Smoothstep => "smoothstep",
+        .Sqrt => "sqrt",
+        .InverseSqrt => "inverseSqrt",
+        .Pow => "pow",
+        .Exp => "exp",
+        .Exp2 => "exp2",
+        .Log => "log",
+        .Log2 => "log2",
+        .Sin => "sin",
+        .Cos => "cos",
+        .Tan => "tan",
+        .Asin => "asin",
+        .Acos => "acos",
+        .Atan => "atan",
+        .Atan2 => "atan2",
+        .Fma => "fma",
+        .Degrees => "degrees",
+        .Radians => "radians",
+        .Length => "length",
+        .Distance => "distance",
+        .Dot => "dot",
+        .Cross => "cross",
+        .Normalize => "normalize",
+        .Reflect => "reflect",
+        .Refract => "refract",
+        .Dpdx => "dpdx",
+        .Dpdy => "dpdy",
+        .Fwidth => "fwidth",
+        _ => {
+            return .Err(f"wgsl_emit: unsupported builtin function {e.builtin_fn}")
+        },
+    }
+
+    mut joined := ""
+    for i in 0..i32(args.len) {
+        if i > 0 { joined = joined + ", " }
+        joined = joined + args[i]
+    }
+    res := f"{fname}({joined})"
+    .Ok(res)
+}
+
+fn emit_step_expr(em: &WgslEmitter, m: &ir.Module, fi: i32, sid: ir.IrStmtId) -> Result<string, string> {
+    if sid == ir.INVALID_ID || sid < 0 || sid >= i32(m.stmts.len) {
+        return .Ok("")
+    }
+    s := &m.stmts[sid]
+    match s.kind {
+        .Store => {
+            lhs := emit_expr(em, m, fi, s.target_expr)?
+            rhs := emit_expr(em, m, fi, s.expr)?
+            res := f"{lhs} = {rhs}"
+            .Ok(res)
+        },
+        .ExprStmt => {
+            emit_expr(em, m, fi, s.expr)
+        },
+        .Block => {
+            if s.stmts.len == 0 {
+                return .Ok("")
+            }
+            if s.stmts.len == 1 {
+                return emit_step_expr(em, m, fi, s.stmts[0])
+            }
+            .Err("wgsl_emit: multi-statement for-loop update is not supported in WGSL")
+        },
+        _ => .Err(f"wgsl_emit: unsupported continue_stmt kind {s.kind} in for-loop"),
+    }
+}
+
+fn emit_stmt_list(em: &mut WgslEmitter, m: &ir.Module, fi: i32, stmts: &[]ir.IrStmtId) -> Result<bool, string> {
+    for i in 0..i32(stmts.len) {
+        emit_stmt(em, m, fi, stmts[i])?
+    }
+    .Ok(true)
+}
+
+fn emit_block_body(em: &mut WgslEmitter, m: &ir.Module, fi: i32, sid: ir.IrStmtId) -> Result<bool, string> {
+    if sid == ir.INVALID_ID || sid < 0 || sid >= i32(m.stmts.len) {
+        return .Ok(true)
+    }
+    s := &m.stmts[sid]
+    if s.kind == .Block {
+        emit_stmt_list(em, m, fi, &s.stmts)?;
+        return .Ok(true)
+    }
+    emit_stmt(em, m, fi, sid)
+}
+
+fn emit_stmt(em: &mut WgslEmitter, m: &ir.Module, fi: i32, sid: ir.IrStmtId) -> Result<bool, string> {
+    if sid == ir.INVALID_ID || sid < 0 || sid >= i32(m.stmts.len) {
+        return .Ok(true)
+    }
+    s := &m.stmts[sid]
+    f := &m.funcs[fi]
+    match s.kind {
+        .Block => {
+            em.writeln("{")
+            em.indent += 1
+            emit_stmt_list(em, m, fi, &s.stmts)?;
+            em.indent -= 1
+            em.writeln("}")
+            .Ok(true)
+        },
+        .LocalInit => {
+            if s.local_id < 0 || s.local_id >= i32(f.locals.len) {
+                return .Err(f"wgsl_emit: invalid local id {s.local_id} in LocalInit")
+            }
+            loc := &f.locals[s.local_id]
+            lname := em.local_names[s.local_id].clone()
+            tname := wgsl_type(m, loc.ty)?
+            if s.expr != ir.INVALID_ID {
+                val := emit_expr(em, m, fi, s.expr)?
+                em.writeln(f"var {lname}: {tname} = {val};")
+            } else {
+                em.writeln(f"var {lname}: {tname};")
+            }
+            .Ok(true)
+        },
+        .Store => {
+            lhs := emit_expr(em, m, fi, s.target_expr)?
+            rhs := emit_expr(em, m, fi, s.expr)?
+            em.writeln(f"{lhs} = {rhs};")
+            .Ok(true)
+        },
+        .ExprStmt => {
+            val := emit_expr(em, m, fi, s.expr)?
+            em.writeln(f"{val};")
+            .Ok(true)
+        },
+        .If => {
+            cond := emit_expr(em, m, fi, s.expr)?
+            em.writeln(f"if ({cond}) {{")
+            em.indent += 1
+            emit_block_body(em, m, fi, s.then_stmt)?;
+            em.indent -= 1
+            if s.else_stmt != ir.INVALID_ID {
+                es := &m.stmts[s.else_stmt]
+                if es.kind == .If {
+                    em.write_indent()
+                    em.write("} else ")
+                    emit_else_if(em, m, fi, s.else_stmt)?;
+                } else {
+                    em.writeln("} else {")
+                    em.indent += 1
+                    emit_block_body(em, m, fi, s.else_stmt)?;
+                    em.indent -= 1
+                    em.writeln("}")
+                }
+            } else {
+                em.writeln("}")
+            }
+            .Ok(true)
+        },
+        .While => {
+            cond := if s.expr != ir.INVALID_ID {
+                emit_expr(em, m, fi, s.expr)?
+            } else {
+                "true"
+            }
+            if s.continue_stmt == ir.INVALID_ID {
+                em.writeln(f"while ({cond}) {{")
+                em.indent += 1
+                emit_block_body(em, m, fi, s.then_stmt)?;
+                em.indent -= 1
+                em.writeln("}")
+            } else {
+                step := emit_step_expr(em, m, fi, s.continue_stmt)?
+                em.writeln(f"for (; {cond}; {step}) {{")
+                em.indent += 1
+                emit_block_body(em, m, fi, s.then_stmt)?;
+                em.indent -= 1
+                em.writeln("}")
+            }
+            .Ok(true)
+        },
+        .Return => {
+            if s.expr == ir.INVALID_ID {
+                em.writeln("return;")
+            } else {
+                val := emit_expr(em, m, fi, s.expr)?
+                em.writeln(f"return {val};")
+            }
+            .Ok(true)
+        },
+        .Break => {
+            em.writeln("break;")
+            .Ok(true)
+        },
+        .Continue => {
+            em.writeln("continue;")
+            .Ok(true)
+        },
+        .Discard => {
+            em.writeln("discard;")
+            .Ok(true)
+        },
+    }
+}
+
+fn emit_else_if(em: &mut WgslEmitter, m: &ir.Module, fi: i32, sid: ir.IrStmtId) -> Result<bool, string> {
+    s := &m.stmts[sid]
+    cond := emit_expr(em, m, fi, s.expr)?
+    em.write(f"if ({cond}) {{\n")
+    em.indent += 1
+    emit_block_body(em, m, fi, s.then_stmt)?;
+    em.indent -= 1
+    if s.else_stmt != ir.INVALID_ID {
+        es := &m.stmts[s.else_stmt]
+        if es.kind == .If {
+            em.write_indent()
+            em.write("} else ")
+            emit_else_if(em, m, fi, s.else_stmt)?;
+        } else {
+            em.writeln("} else {")
+            em.indent += 1
+            emit_block_body(em, m, fi, s.else_stmt)?;
+            em.indent -= 1
+            em.writeln("}")
+        }
+    } else {
+        em.writeln("}")
+    }
+    .Ok(true)
+}
+
+fn build_local_names(m: &ir.Module, fi: i32) -> []string {
+    f := &m.funcs[fi]
+    mut names: []string = []
+    mut used: []string = []
+    // Reserve module-scope globals and constants so locals never shadow them
+    for gi in 0..i32(m.globals.len) {
+        used.push(m.globals[gi].name.clone())
+    }
+    for ci in 0..i32(m.consts.len) {
+        used.push(m.consts[ci].name.clone())
+    }
+    for li in 0..i32(f.locals.len) {
+        base := f.locals[li].name.clone()
+        mut collides := false
+        for ui in 0..i32(used.len) {
+            if used[ui] == base {
+                collides = true
+                break
+            }
+        }
+        chosen := if collides { f"{base}_{li}" } else { base }
+        used.push(chosen.clone())
+        names.push(move chosen)
+    }
+    names
+}
+
+fn emit_consts(em: &mut WgslEmitter, m: &ir.Module) -> Result<bool, string> {
+    if m.consts.len == 0 {
+        return .Ok(true)
+    }
+    for ci in 0..i32(m.consts.len) {
+        c := &m.consts[ci]
+        tname := wgsl_type(m, c.ty)?
+        val := if c.ty == ir.TY_F32 {
+            format_float(c.float_val)
+        } else if c.ty == ir.TY_BOOL {
+            if c.bool_val { "true" } else { "false" }
+        } else {
+            format_int(c.int_val, c.ty)
+        }
+        em.writeln(f"const {c.name}: {tname} = {val};")
+    }
+    em.write_blank()
+    .Ok(true)
+}
+
+fn emit_structs(em: &mut WgslEmitter, m: &ir.Module, roles: &StructRoles) -> Result<bool, string> {
+    for si in 0..i32(m.structs.len) {
+        st := &m.structs[si]
+        em.writeln(f"struct {st.name} {{")
+        em.indent += 1
+        is_vs_in_only := roles.used_as_vs_in[si] && !roles.used_as_vs_out[si] && !roles.used_as_fs_in[si]
+        is_fs_out_only := roles.used_as_fs_out[si] && !roles.used_as_vs_out[si] && !roles.used_as_fs_in[si]
+        for fi in 0..i32(st.fields.len) {
+            fld := &st.fields[fi]
+            tname := wgsl_type(m, fld.ty)?
+            mut prefix := ""
+            if fld.io.builtin != .None {
+                battr := builtin_attr(fld.io.builtin)
+                if battr != "" {
+                    prefix = battr + " "
+                }
+            } else if fld.io.has_location {
+                if !is_vs_in_only && !is_fs_out_only &&
+                   (fld.io.flat || is_integer_or_int_vec(m, fld.ty)) {
+                    prefix = f"@interpolate(flat) @location({fld.io.location}) "
+                } else {
+                    prefix = f"@location({fld.io.location}) "
+                }
+            }
+            em.writeln(f"{prefix}{fld.name}: {tname},")
+        }
+        em.indent -= 1
+        em.writeln("};")
+        em.write_blank()
+    }
+    .Ok(true)
+}
+
+fn emit_globals(em: &mut WgslEmitter, m: &ir.Module) -> Result<bool, string> {
+    if m.globals.len == 0 {
+        return .Ok(true)
+    }
+    for gi in 0..i32(m.globals.len) {
+        g := &m.globals[gi]
+        match g.storage {
+            .Push => {
+                tname := wgsl_type(m, g.ty)?
+                em.writeln(f"@group(0) @binding(15) var<uniform> {g.name}: {tname};")
+            },
+            .Uniform => {
+                tname := wgsl_type(m, g.ty)?
+                em.writeln(f"@group({g.set}) @binding({g.binding}) var<uniform> {g.name}: {tname};")
+            },
+            .StorageRead => {
+                tname := wgsl_type(m, g.ty)?
+                em.writeln(f"@group({g.set}) @binding({g.binding}) var<storage, read> {g.name}: {tname};")
+            },
+            .StorageReadWrite => {
+                tname := wgsl_type(m, g.ty)?
+                em.writeln(f"@group({g.set}) @binding({g.binding}) var<storage, read_write> {g.name}: {tname};")
+            },
+            .Texture => {
+                em.writeln(f"@group({g.set}) @binding({g.binding}) var {g.name}: texture_2d<f32>;")
+            },
+            .Sampler => {
+                em.writeln(f"@group({g.set}) @binding({g.binding}) var {g.name}: sampler;")
+            },
+            .StorageTexRead => {
+                em.writeln(f"@group({g.set}) @binding({g.binding}) var {g.name}: texture_storage_2d<rgba8unorm, read>;")
+            },
+            .StorageTexWrite => {
+                em.writeln(f"@group({g.set}) @binding({g.binding}) var {g.name}: texture_storage_2d<rgba8unorm, write>;")
+            },
+            .StorageTexReadWrite => {
+                em.writeln(f"@group({g.set}) @binding({g.binding}) var {g.name}: texture_storage_2d<rgba8unorm, read_write>;")
+            },
+        }
+    }
+    em.write_blank()
+    .Ok(true)
+}
+
+fn emit_helper_func(em: &mut WgslEmitter, m: &ir.Module, fi: i32) -> Result<bool, string> {
+    f := &m.funcs[fi]
+    em.local_names = build_local_names(m, fi)
+
+    mut params_str := ""
+    for pi in 0..f.param_count {
+        if pi > 0 { params_str = params_str + ", " }
+        p := &f.locals[pi]
+        pname := em.local_names[pi].clone()
+        tname := wgsl_type(m, p.ty)?
+        params_str = params_str + f"{pname}: {tname}"
+    }
+
+    ret_part := if f.ret_ty == ir.TY_VOID {
+        ""
+    } else {
+        rt := wgsl_type(m, f.ret_ty)?
+        f" -> {rt}"
+    }
+
+    em.writeln(f"fn {f.name}({params_str}){ret_part} {{")
+    em.indent += 1
+    emit_block_body(em, m, fi, f.body)?;
+    em.indent -= 1
+    em.writeln("}")
+    em.write_blank()
+    .Ok(true)
+}
+
+fn emit_entry_func(em: &mut WgslEmitter, m: &ir.Module, fi: i32) -> Result<bool, string> {
+    f := &m.funcs[fi]
+    em.local_names = build_local_names(m, fi)
+
+    match f.stage {
+        .Vertex => em.writeln("@vertex"),
+        .Fragment => em.writeln("@fragment"),
+        .Compute => em.writeln(f"@compute @workgroup_size({f.workgroup_x}, {f.workgroup_y}, {f.workgroup_z})"),
+    }
+
+    mut params: []string = []
+    for pi in 0..f.param_count {
+        p := &f.locals[pi]
+        pname := em.local_names[pi].clone()
+        tname := wgsl_type(m, p.ty)?
+        if p.io.builtin != .None {
+            battr := builtin_attr(p.io.builtin)
+            params.push(f"{battr} {pname}: {tname}")
+        } else if p.io.has_location {
+            if f.stage == .Fragment && (p.io.flat || is_integer_or_int_vec(m, p.ty)) {
+                params.push(f"@interpolate(flat) @location({p.io.location}) {pname}: {tname}")
+            } else {
+                params.push(f"@location({p.io.location}) {pname}: {tname}")
+            }
+        } else {
+            params.push(f"{pname}: {tname}")
+        }
+    }
+
+    ret_part := if f.stage == .Compute || f.ret_ty == ir.TY_VOID {
+        ""
+    } else {
+        rt := wgsl_type(m, f.ret_ty)?
+        if f.ret_io.builtin != .None {
+            battr := builtin_attr(f.ret_io.builtin)
+            f" -> {battr} {rt}"
+        } else if f.ret_io.has_location {
+            f" -> @location({f.ret_io.location}) {rt}"
+        } else {
+            f" -> {rt}"
+        }
+    }
+
+    if params.len <= 2 {
+        mut pstr := ""
+        for i in 0..i32(params.len) {
+            if i > 0 { pstr = pstr + ", " }
+            pstr = pstr + params[i]
+        }
+        em.writeln(f"fn {f.name}({pstr}){ret_part} {{")
+    } else {
+        em.writeln(f"fn {f.name}(")
+        em.indent += 1
+        for i in 0..i32(params.len) {
+            comma := if i + 1 < i32(params.len) { "," } else { "" }
+            em.writeln(f"{params[i]}{comma}")
+        }
+        em.indent -= 1
+        em.writeln(f"){ret_part} {{")
+    }
+
+    em.indent += 1
+    emit_block_body(em, m, fi, f.body)?;
+    em.indent -= 1
+    em.writeln("}")
+    em.write_blank()
+    .Ok(true)
+}
+
+pub fn emit_module(m: &ir.Module) -> Result<string, string> {
+    mut em := WgslEmitter::new()
+    roles := classify_structs(m)
+
+    em.writeln("// Generated by Prisma — WebGPU Shading Language (WGSL 1.0)")
+    em.write_blank()
+
+    emit_consts(&mut em, m)?;
+    emit_structs(&mut em, m, &roles)?;
+    emit_globals(&mut em, m)?;
+
+    // Emit helper functions first, then entry points
+    for fi in 0..i32(m.funcs.len) {
+        if !m.funcs[fi].is_entry {
+            emit_helper_func(&mut em, m, fi)?;
+        }
+    }
+    for fi in 0..i32(m.funcs.len) {
+        if m.funcs[fi].is_entry {
+            emit_entry_func(&mut em, m, fi)?;
+        }
+    }
+
+    res := em.out.clone()
+    .Ok(res)
+}
+
+fn str_contains(hay: string, needle: string) -> bool {
+    hb := hay.bytes()
+    nb := needle.bytes()
+    hl := i32(hb.len)
+    nl := i32(nb.len)
+    if nl == 0 { return true }
+    if nl > hl { return false }
+    for i in 0..(hl - nl + 1) {
+        mut ok := true
+        for j in 0..nl {
+            if hb[i + j] != nb[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+@test
+fn test_wgsl_vertex_fragment_and_push_bindings() {
+    mut m := ir.Module::new()
+    sp := tok.Span::zero()
+
+    // Const: const GAIN: f32 = 1.5;
+    m.consts.push(ir.IrConst {
+        name: "GAIN", ty: ir.TY_F32, int_val: 0, float_val: 1.5, bool_val: false,
+    })
+
+    // Struct Push { scale: f32 }
+    push_ty_id := i32(m.types.len)
+    m.types.push(ir.TypeInfo {
+        kind: .Struct, elem_ty: ir.INVALID_ID, count: 0, struct_id: 0,
+        size_bytes: 4, align_bytes: 4, stride_bytes: 0,
+    })
+    m.structs.push(ir.IrStruct {
+        name: "Push",
+        fields: [
+            ir.IrStructField { name: "scale", ty: ir.TY_F32, offset: 0, io: ast.IoAttr::empty() },
+        ],
+        size_bytes: 4, align_bytes: 4, type_id: push_ty_id,
+    })
+
+    // Struct VsOut { @builtin(position) pos: vec4, @location(0) color: vec3, @location(1) id: u32 }
+    vs_out_ty_id := i32(m.types.len)
+    m.types.push(ir.TypeInfo {
+        kind: .Struct, elem_ty: ir.INVALID_ID, count: 0, struct_id: 1,
+        size_bytes: 32, align_bytes: 16, stride_bytes: 0,
+    })
+    m.structs.push(ir.IrStruct {
+        name: "VsOut",
+        fields: [
+            ir.IrStructField {
+                name: "pos", ty: ir.TY_VEC4, offset: 0,
+                io: ast.IoAttr { has_location: false, location: 0, builtin: .Position, flat: false },
+            },
+            ir.IrStructField {
+                name: "color", ty: ir.TY_VEC3, offset: 16,
+                io: ast.IoAttr { has_location: true, location: 0, builtin: .None, flat: false },
+            },
+            ir.IrStructField {
+                name: "id", ty: ir.TY_U32, offset: 28,
+                io: ast.IoAttr { has_location: true, location: 1, builtin: .None, flat: false },
+            },
+        ],
+        size_bytes: 32, align_bytes: 16, type_id: vs_out_ty_id,
+    })
+
+    // Global 0: @push var push: Push
+    m.globals.push(ir.IrGlobal {
+        name: "push", storage: .Push, set: 0, binding: 0, ty: push_ty_id, is_runtime_array_buffer: false,
+    })
+
+    // Global 1: @binding(0, 0) var<storage, read> items: []vec4
+    rta_vec4 := m.intern_runtime_array(ir.TY_VEC4)
+    m.globals.push(ir.IrGlobal {
+        name: "items", storage: .StorageRead, set: 0, binding: 0, ty: rta_vec4, is_runtime_array_buffer: true,
+    })
+
+    // Helper func 0: fn apply_scale(v: vec3) -> vec3 { return v * push.scale; }
+    mut e_v := ir.IrExpr::empty(.LocalRef, ir.TY_VEC3, sp)
+    e_v.local_id = 0
+    id_v := m.add_expr(move e_v)
+
+    mut e_push := ir.IrExpr::empty(.GlobalRef, push_ty_id, sp)
+    e_push.global_id = 0
+    id_push := m.add_expr(move e_push)
+
+    mut e_scale := ir.IrExpr::empty(.FieldAccess, ir.TY_F32, sp)
+    e_scale.lhs = id_push
+    e_scale.field_idx = 0
+    id_scale := m.add_expr(move e_scale)
+
+    mut e_mul := ir.IrExpr::empty(.Binary, ir.TY_VEC3, sp)
+    e_mul.bin_op = .Mul
+    e_mul.lhs = id_v
+    e_mul.rhs = id_scale
+    id_mul := m.add_expr(move e_mul)
+
+    mut s_ret0 := ir.IrStmt::empty(.Return, sp)
+    s_ret0.expr = id_mul
+    id_ret0 := m.add_stmt(move s_ret0)
+
+    mut s_blk0 := ir.IrStmt::empty(.Block, sp)
+    s_blk0.stmts = [id_ret0]
+    id_blk0 := m.add_stmt(move s_blk0)
+
+    m.funcs.push(ir.IrFunc {
+        name: "apply_scale",
+        is_entry: false,
+        stage: .Vertex,
+        workgroup_x: 1, workgroup_y: 1, workgroup_z: 1,
+        param_count: 1,
+        locals: [
+            ir.IrLocal { name: "v", ty: ir.TY_VEC3, is_param: true, is_mut: false, io: ast.IoAttr::empty() },
+        ],
+        ret_ty: ir.TY_VEC3,
+        ret_io: ast.IoAttr::empty(),
+        body: id_blk0,
+    })
+
+    // Vertex func 1: @vertex fn vs_main(@location(0) pos: vec3, @builtin(vertex_index) vid: u32) -> VsOut
+    mut e_p := ir.IrExpr::empty(.LocalRef, ir.TY_VEC3, sp)
+    e_p.local_id = 0
+    id_p := m.add_expr(move e_p)
+
+    mut e_call := ir.IrExpr::empty(.CallUser, ir.TY_VEC3, sp)
+    e_call.func_id = 0
+    e_call.args = [id_p]
+    id_call := m.add_expr(move e_call)
+
+    mut e_one := ir.IrExpr::empty(.FloatLit, ir.TY_F32, sp)
+    e_one.float_val = 1.0
+    id_one := m.add_expr(move e_one)
+
+    mut e_pos4 := ir.IrExpr::empty(.Construct, ir.TY_VEC4, sp)
+    e_pos4.args = [id_call, id_one]
+    id_pos4 := m.add_expr(move e_pos4)
+
+    mut e_vid := ir.IrExpr::empty(.LocalRef, ir.TY_U32, sp)
+    e_vid.local_id = 1
+    id_vid := m.add_expr(move e_vid)
+
+    mut e_out := ir.IrExpr::empty(.Construct, vs_out_ty_id, sp)
+    e_out.args = [id_pos4, id_p, id_vid]
+    id_out := m.add_expr(move e_out)
+
+    mut s_ret1 := ir.IrStmt::empty(.Return, sp)
+    s_ret1.expr = id_out
+    id_ret1 := m.add_stmt(move s_ret1)
+
+    mut s_blk1 := ir.IrStmt::empty(.Block, sp)
+    s_blk1.stmts = [id_ret1]
+    id_blk1 := m.add_stmt(move s_blk1)
+
+    m.funcs.push(ir.IrFunc {
+        name: "vs_main",
+        is_entry: true,
+        stage: .Vertex,
+        workgroup_x: 1, workgroup_y: 1, workgroup_z: 1,
+        param_count: 2,
+        locals: [
+            ir.IrLocal {
+                name: "pos", ty: ir.TY_VEC3, is_param: true, is_mut: false,
+                io: ast.IoAttr { has_location: true, location: 0, builtin: .None, flat: false },
+            },
+            ir.IrLocal {
+                name: "vid", ty: ir.TY_U32, is_param: true, is_mut: false,
+                io: ast.IoAttr { has_location: false, location: 0, builtin: .VertexIndex, flat: false },
+            },
+        ],
+        ret_ty: vs_out_ty_id,
+        ret_io: ast.IoAttr::empty(),
+        body: id_blk1,
+    })
+
+    // Fragment func 2: @fragment fn fs_main(in: VsOut, @builtin(frag_coord) fc: vec4) -> @location(0) vec4
+    mut e_items := ir.IrExpr::empty(.GlobalRef, rta_vec4, sp)
+    e_items.global_id = 1
+    id_items := m.add_expr(move e_items)
+
+    mut e_len := ir.IrExpr::empty(.CallBuiltin, ir.TY_U32, sp)
+    e_len.builtin_fn = .ArrayLen
+    e_len.args = [id_items]
+    id_len := m.add_expr(move e_len)
+
+    mut s_len := ir.IrStmt::empty(.LocalInit, sp)
+    s_len.local_id = 2
+    s_len.expr = id_len
+    id_s_len := m.add_stmt(move s_len)
+
+    mut e_in := ir.IrExpr::empty(.LocalRef, vs_out_ty_id, sp)
+    e_in.local_id = 0
+    id_in := m.add_expr(move e_in)
+
+    mut e_col := ir.IrExpr::empty(.FieldAccess, ir.TY_VEC3, sp)
+    e_col.lhs = id_in
+    e_col.field_idx = 1
+    id_col := m.add_expr(move e_col)
+
+    mut e_alpha := ir.IrExpr::empty(.FloatLit, ir.TY_F32, sp)
+    e_alpha.float_val = 1.0
+    id_alpha := m.add_expr(move e_alpha)
+
+    mut e_rgba := ir.IrExpr::empty(.Construct, ir.TY_VEC4, sp)
+    e_rgba.args = [id_col, id_alpha]
+    id_rgba := m.add_expr(move e_rgba)
+
+    mut s_ret2 := ir.IrStmt::empty(.Return, sp)
+    s_ret2.expr = id_rgba
+    id_ret2 := m.add_stmt(move s_ret2)
+
+    mut s_blk2 := ir.IrStmt::empty(.Block, sp)
+    s_blk2.stmts = [id_s_len, id_ret2]
+    id_blk2 := m.add_stmt(move s_blk2)
+
+    m.funcs.push(ir.IrFunc {
+        name: "fs_main",
+        is_entry: true,
+        stage: .Fragment,
+        workgroup_x: 1, workgroup_y: 1, workgroup_z: 1,
+        param_count: 2,
+        locals: [
+            ir.IrLocal { name: "in", ty: vs_out_ty_id, is_param: true, is_mut: false, io: ast.IoAttr::empty() },
+            ir.IrLocal {
+                name: "fc", ty: ir.TY_VEC4, is_param: true, is_mut: false,
+                io: ast.IoAttr { has_location: false, location: 0, builtin: .FragCoord, flat: false },
+            },
+            ir.IrLocal { name: "n", ty: ir.TY_U32, is_param: false, is_mut: false, io: ast.IoAttr::empty() },
+        ],
+        ret_ty: ir.TY_VEC4,
+        ret_io: ast.IoAttr { has_location: true, location: 0, builtin: .None, flat: false },
+        body: id_blk2,
+    })
+
+    res := emit_module(&m)
+    match res {
+        .Ok(code) => {
+            assert(str_contains(code, "const GAIN: f32 = 1.5;"))
+            assert(str_contains(code, "@builtin(position) pos: vec4<f32>,"))
+            assert(str_contains(code, "@location(0) color: vec3<f32>,"))
+            assert(str_contains(code, "@interpolate(flat) @location(1) id: u32,"))
+            assert(str_contains(code, "@group(0) @binding(15) var<uniform> push: Push;"))
+            assert(str_contains(code, "@group(0) @binding(0) var<storage, read> items: array<vec4<f32>>;"))
+            assert(str_contains(code, "fn apply_scale(v: vec3<f32>) -> vec3<f32>"))
+            assert(str_contains(code, "@vertex\nfn vs_main(@location(0) pos: vec3<f32>, @builtin(vertex_index) vid: u32) -> VsOut"))
+            assert(str_contains(code, "return VsOut(vec4<f32>(apply_scale(pos), 1.0), pos, vid);"))
+            assert(str_contains(code, "@fragment\nfn fs_main(in: VsOut, @builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32>"))
+            assert(str_contains(code, "var n: u32 = arrayLength(&items);"))
+        },
+        .Err(_err) => {
+            assert(false)
+        },
+    }
+}
+
+@test
+fn test_wgsl_compute_and_storage_textures() {
+    mut m := ir.Module::new()
+    sp := tok.Span::zero()
+
+    m.globals.push(ir.IrGlobal {
+        name: "src_tex", storage: .StorageTexRead, set: 0, binding: 0,
+        ty: ir.TY_STORAGE_TEX, is_runtime_array_buffer: false,
+    })
+    m.globals.push(ir.IrGlobal {
+        name: "dst_tex", storage: .StorageTexWrite, set: 0, binding: 1,
+        ty: ir.TY_STORAGE_TEX, is_runtime_array_buffer: false,
+    })
+    m.globals.push(ir.IrGlobal {
+        name: "sampled_tex", storage: .Texture, set: 0, binding: 2,
+        ty: ir.TY_TEXTURE2D, is_runtime_array_buffer: false,
+    })
+
+    mut e_src := ir.IrExpr::empty(.GlobalRef, ir.TY_STORAGE_TEX, sp)
+    e_src.global_id = 0
+    id_src := m.add_expr(move e_src)
+
+    mut e_dst := ir.IrExpr::empty(.GlobalRef, ir.TY_STORAGE_TEX, sp)
+    e_dst.global_id = 1
+    id_dst := m.add_expr(move e_dst)
+
+    mut e_smp := ir.IrExpr::empty(.GlobalRef, ir.TY_TEXTURE2D, sp)
+    e_smp.global_id = 2
+    id_smp := m.add_expr(move e_smp)
+
+    mut e_gid := ir.IrExpr::empty(.LocalRef, ir.TY_UVEC3, sp)
+    e_gid.local_id = 0
+    id_gid := m.add_expr(move e_gid)
+
+    mut e_xy := ir.IrExpr::empty(.Swizzle, ir.TY_UVEC2, sp)
+    e_xy.lhs = id_gid
+    e_xy.swizzle_len = 2
+    e_xy.sw0 = 0
+    e_xy.sw1 = 1
+    id_xy := m.add_expr(move e_xy)
+
+    mut e_sz := ir.IrExpr::empty(.CallBuiltin, ir.TY_UVEC2, sp)
+    e_sz.builtin_fn = .TexSize
+    e_sz.args = [id_src]
+    id_sz := m.add_expr(move e_sz)
+
+    mut s_init_sz := ir.IrStmt::empty(.LocalInit, sp)
+    s_init_sz.local_id = 1
+    s_init_sz.expr = id_sz
+    id_init_sz := m.add_stmt(move s_init_sz)
+
+    // Storage texture load (2 args in WGSL)
+    mut e_load_st := ir.IrExpr::empty(.CallBuiltin, ir.TY_VEC4, sp)
+    e_load_st.builtin_fn = .TexLoad
+    e_load_st.args = [id_src, id_xy]
+    id_load_st := m.add_expr(move e_load_st)
+
+    mut s_init_c := ir.IrStmt::empty(.LocalInit, sp)
+    s_init_c.local_id = 2
+    s_init_c.expr = id_load_st
+    id_init_c := m.add_stmt(move s_init_c)
+
+    // Sampled texture load (3 args with mip level 0 in WGSL)
+    mut e_load_2d := ir.IrExpr::empty(.CallBuiltin, ir.TY_VEC4, sp)
+    e_load_2d.builtin_fn = .TexLoad
+    e_load_2d.args = [id_smp, id_xy]
+    id_load_2d := m.add_expr(move e_load_2d)
+
+    mut s_init_d := ir.IrStmt::empty(.LocalInit, sp)
+    s_init_d.local_id = 3
+    s_init_d.expr = id_load_2d
+    id_init_d := m.add_stmt(move s_init_d)
+
+    mut e_c := ir.IrExpr::empty(.LocalRef, ir.TY_VEC4, sp)
+    e_c.local_id = 2
+    id_c := m.add_expr(move e_c)
+
+    mut e_store := ir.IrExpr::empty(.CallBuiltin, ir.TY_VOID, sp)
+    e_store.builtin_fn = .TexStore
+    e_store.args = [id_dst, id_xy, id_c]
+    id_store := m.add_expr(move e_store)
+
+    mut s_store := ir.IrStmt::empty(.ExprStmt, sp)
+    s_store.expr = id_store
+    id_store_stmt := m.add_stmt(move s_store)
+
+    mut s_blk := ir.IrStmt::empty(.Block, sp)
+    s_blk.stmts = [id_init_sz, id_init_c, id_init_d, id_store_stmt]
+    id_blk := m.add_stmt(move s_blk)
+
+    m.funcs.push(ir.IrFunc {
+        name: "cs_copy",
+        is_entry: true,
+        stage: .Compute,
+        workgroup_x: 8, workgroup_y: 8, workgroup_z: 1,
+        param_count: 1,
+        locals: [
+            ir.IrLocal {
+                name: "gid", ty: ir.TY_UVEC3, is_param: true, is_mut: false,
+                io: ast.IoAttr { has_location: false, location: 0, builtin: .GlobalInvocationId, flat: false },
+            },
+            ir.IrLocal { name: "sz", ty: ir.TY_UVEC2, is_param: false, is_mut: false, io: ast.IoAttr::empty() },
+            ir.IrLocal { name: "c", ty: ir.TY_VEC4, is_param: false, is_mut: false, io: ast.IoAttr::empty() },
+            ir.IrLocal { name: "d", ty: ir.TY_VEC4, is_param: false, is_mut: false, io: ast.IoAttr::empty() },
+        ],
+        ret_ty: ir.TY_VOID,
+        ret_io: ast.IoAttr::empty(),
+        body: id_blk,
+    })
+
+    res := emit_module(&m)
+    match res {
+        .Ok(code) => {
+            assert(str_contains(code, "@group(0) @binding(0) var src_tex: texture_storage_2d<rgba8unorm, read>;"))
+            assert(str_contains(code, "@group(0) @binding(1) var dst_tex: texture_storage_2d<rgba8unorm, write>;"))
+            assert(str_contains(code, "@group(0) @binding(2) var sampled_tex: texture_2d<f32>;"))
+            assert(str_contains(code, "@compute @workgroup_size(8, 8, 1)\nfn cs_copy(@builtin(global_invocation_id) gid: vec3<u32>)"))
+            assert(str_contains(code, "var sz: vec2<u32> = textureDimensions(src_tex);"))
+            assert(str_contains(code, "var c: vec4<f32> = textureLoad(src_tex, gid.xy);"))
+            assert(str_contains(code, "var d: vec4<f32> = textureLoad(sampled_tex, gid.xy, 0);"))
+            assert(str_contains(code, "textureStore(dst_tex, gid.xy, c);"))
+        },
+        .Err(_err) => {
+            assert(false)
+        },
+    }
+}
+
+@test
+fn test_wgsl_select_order_builtins_loops_and_arrays() {
+    assert(format_float(0.0) == "0.0")
+    assert(format_float(1.0) == "1.0")
+    assert(format_float(-2.5) == "-2.5")
+
+    mut m := ir.Module::new()
+    sp := tok.Span::zero()
+
+    arr4_ty := m.intern_fixed_array(ir.TY_F32, 4)
+
+    kd_ty := i32(m.types.len)
+    m.types.push(ir.TypeInfo {
+        kind: .Struct, elem_ty: ir.INVALID_ID, count: 0, struct_id: 0,
+        size_bytes: 16, align_bytes: 4, stride_bytes: 0,
+    })
+    m.structs.push(ir.IrStruct {
+        name: "KernelData",
+        fields: [
+            ir.IrStructField { name: "weights", ty: arr4_ty, offset: 0, io: ast.IoAttr::empty() },
+        ],
+        size_bytes: 16, align_bytes: 4, type_id: kd_ty,
+    })
+
+    m.globals.push(ir.IrGlobal {
+        name: "kd", storage: .Uniform, set: 0, binding: 0, ty: kd_ty, is_runtime_array_buffer: false,
+    })
+    m.globals.push(ir.IrGlobal {
+        name: "tex", storage: .Texture, set: 0, binding: 1, ty: ir.TY_TEXTURE2D, is_runtime_array_buffer: false,
+    })
+    m.globals.push(ir.IrGlobal {
+        name: "samp", storage: .Sampler, set: 0, binding: 2, ty: ir.TY_SAMPLER, is_runtime_array_buffer: false,
+    })
+
+    mut e_i0 := ir.IrExpr::empty(.IntLit, ir.TY_I32, sp)
+    e_i0.int_val = 0
+    id_i0 := m.add_expr(move e_i0)
+
+    mut s_init_i := ir.IrStmt::empty(.LocalInit, sp)
+    s_init_i.local_id = 1
+    s_init_i.expr = id_i0
+    id_init_i := m.add_stmt(move s_init_i)
+
+    mut e_i_ref := ir.IrExpr::empty(.LocalRef, ir.TY_I32, sp)
+    e_i_ref.local_id = 1
+    id_i_ref := m.add_expr(move e_i_ref)
+
+    mut e_four := ir.IrExpr::empty(.IntLit, ir.TY_I32, sp)
+    e_four.int_val = 4
+    id_four := m.add_expr(move e_four)
+
+    mut e_cond := ir.IrExpr::empty(.Binary, ir.TY_BOOL, sp)
+    e_cond.bin_op = .Lt
+    e_cond.lhs = id_i_ref
+    e_cond.rhs = id_four
+    id_cond := m.add_expr(move e_cond)
+
+    mut e_one_i := ir.IrExpr::empty(.IntLit, ir.TY_I32, sp)
+    e_one_i.int_val = 1
+    id_one_i := m.add_expr(move e_one_i)
+
+    mut e_inc := ir.IrExpr::empty(.Binary, ir.TY_I32, sp)
+    e_inc.bin_op = .Add
+    e_inc.lhs = id_i_ref
+    e_inc.rhs = id_one_i
+    id_inc := m.add_expr(move e_inc)
+
+    mut s_step := ir.IrStmt::empty(.Store, sp)
+    s_step.target_expr = id_i_ref
+    s_step.expr = id_inc
+    id_step := m.add_stmt(move s_step)
+
+    mut s_body := ir.IrStmt::empty(.Block, sp)
+    s_body.stmts = []
+    id_body := m.add_stmt(move s_body)
+
+    mut s_while := ir.IrStmt::empty(.While, sp)
+    s_while.expr = id_cond
+    s_while.then_stmt = id_body
+    s_while.continue_stmt = id_step
+    id_while := m.add_stmt(move s_while)
+
+    mut s_arr := ir.IrStmt::empty(.LocalInit, sp)
+    s_arr.local_id = 2
+    s_arr.expr = ir.INVALID_ID
+    id_arr := m.add_stmt(move s_arr)
+
+    mut e_tex := ir.IrExpr::empty(.GlobalRef, ir.TY_TEXTURE2D, sp)
+    e_tex.global_id = 1
+    id_tex := m.add_expr(move e_tex)
+
+    mut e_samp := ir.IrExpr::empty(.GlobalRef, ir.TY_SAMPLER, sp)
+    e_samp.global_id = 2
+    id_samp := m.add_expr(move e_samp)
+
+    mut e_uv := ir.IrExpr::empty(.LocalRef, ir.TY_VEC2, sp)
+    e_uv.local_id = 0
+    id_uv := m.add_expr(move e_uv)
+
+    mut e_zero_f := ir.IrExpr::empty(.FloatLit, ir.TY_F32, sp)
+    e_zero_f.float_val = 0.0
+    id_zero_f := m.add_expr(move e_zero_f)
+
+    mut e_one_f := ir.IrExpr::empty(.FloatLit, ir.TY_F32, sp)
+    e_one_f.float_val = 1.0
+    id_one_f := m.add_expr(move e_one_f)
+
+    mut e_slod := ir.IrExpr::empty(.CallBuiltin, ir.TY_VEC4, sp)
+    e_slod.builtin_fn = .SampleLod
+    e_slod.args = [id_tex, id_samp, id_uv, id_zero_f]
+    id_slod := m.add_expr(move e_slod)
+
+    mut e_rsqrt := ir.IrExpr::empty(.CallBuiltin, ir.TY_F32, sp)
+    e_rsqrt.builtin_fn = .InverseSqrt
+    e_rsqrt.args = [id_one_f]
+    id_rsqrt := m.add_expr(move e_rsqrt)
+
+    mut e_dx := ir.IrExpr::empty(.CallBuiltin, ir.TY_F32, sp)
+    e_dx.builtin_fn = .Dpdx
+    e_dx.args = [id_rsqrt]
+    id_dx := m.add_expr(move e_dx)
+
+    mut e_cond_b := ir.IrExpr::empty(.BoolLit, ir.TY_BOOL, sp)
+    e_cond_b.bool_val = true
+    id_cond_b := m.add_expr(move e_cond_b)
+
+    // SelectExpr(cond=true, true_val=dpdx(inverseSqrt(1.0)), false_val=0.0)
+    // Must emit WGSL select(0.0, dpdx(inverseSqrt(1.0)), true)!
+    mut e_sel := ir.IrExpr::empty(.SelectExpr, ir.TY_F32, sp)
+    e_sel.lhs = id_cond_b
+    e_sel.rhs = id_dx
+    e_sel.extra = id_zero_f
+    id_sel := m.add_expr(move e_sel)
+
+    mut s_sel_stmt := ir.IrStmt::empty(.ExprStmt, sp)
+    s_sel_stmt.expr = id_sel
+    id_sel_stmt := m.add_stmt(move s_sel_stmt)
+
+    mut s_disc := ir.IrStmt::empty(.Discard, sp)
+    id_disc := m.add_stmt(move s_disc)
+
+    mut s_if := ir.IrStmt::empty(.If, sp)
+    s_if.expr = id_cond_b
+    s_if.then_stmt = id_disc
+    id_if := m.add_stmt(move s_if)
+
+    mut s_ret := ir.IrStmt::empty(.Return, sp)
+    s_ret.expr = id_slod
+    id_ret := m.add_stmt(move s_ret)
+
+    mut s_top := ir.IrStmt::empty(.Block, sp)
+    s_top.stmts = [id_init_i, id_while, id_arr, id_sel_stmt, id_if, id_ret]
+    id_top := m.add_stmt(move s_top)
+
+    m.funcs.push(ir.IrFunc {
+        name: "fs_test",
+        is_entry: true,
+        stage: .Fragment,
+        workgroup_x: 1, workgroup_y: 1, workgroup_z: 1,
+        param_count: 1,
+        locals: [
+            ir.IrLocal {
+                name: "uv", ty: ir.TY_VEC2, is_param: true, is_mut: false,
+                io: ast.IoAttr { has_location: true, location: 0, builtin: .None, flat: false },
+            },
+            ir.IrLocal { name: "i", ty: ir.TY_I32, is_param: false, is_mut: true, io: ast.IoAttr::empty() },
+            ir.IrLocal { name: "arr", ty: arr4_ty, is_param: false, is_mut: true, io: ast.IoAttr::empty() },
+        ],
+        ret_ty: ir.TY_VEC4,
+        ret_io: ast.IoAttr { has_location: true, location: 0, builtin: .None, flat: false },
+        body: id_top,
+    })
+
+    res := emit_module(&m)
+    match res {
+        .Ok(code) => {
+            assert(str_contains(code, "weights: array<f32, 4>,"))
+            assert(str_contains(code, "var arr: array<f32, 4>;"))
+            assert(str_contains(code, "for (; (i < 4); i = (i + 1))"))
+            assert(str_contains(code, "textureSampleLevel(tex, samp, uv, 0.0)"))
+            assert(str_contains(code, "select(0.0, dpdx(inverseSqrt(1.0)), true);"))
+            assert(str_contains(code, "discard;"))
+        },
+        .Err(_err) => {
+            assert(false)
+        },
+    }
+}

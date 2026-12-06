@@ -1,4 +1,4 @@
-// Prisma — Pure-Dunder Cross-Target GPU Shader Compiler (SPIR-V 1.3 + Metal MSL).
+// Prisma — Pure-Dunder Cross-Target GPU Shader Compiler (SPIR-V 1.3 + Metal MSL + WebGPU WGSL).
 // Zero C/ObjC/C++/Rust/Swift shims, zero libshaderc, zero glslang, zero SPIRV-Cross.
 
 import .token as token
@@ -11,6 +11,7 @@ import .spirv_defs as spirv_defs
 import .spirv_emit as spirv_emit
 import .spirv_dis as spirv_dis
 import .msl_emit as msl_emit
+import .wgsl_emit as wgsl_emit
 
 pub type Token = token.Token
 pub type TokenKind = token.TokenKind
@@ -44,6 +45,7 @@ pub struct EntrySpirv {
 pub struct CompiledShader {
     entries: []EntrySpirv,
     msl: string,
+    wgsl: string,
 }
 
 // Lex Prisma Shading Language source into tokens.
@@ -137,7 +139,14 @@ pub fn compile_msl(src: string) -> Result<string, string> {
     .Ok(msl)
 }
 
-// Compile once through the frontend & IR and emit both SPIR-V 1.3 (all entry points) and MSL.
+// Compile Prisma Shading Language source to WebGPU Shading Language (WGSL 1.0).
+pub fn compile_wgsl(src: string) -> Result<string, string> {
+    m := check(src)?
+    wgsl := wgsl_emit.emit_module(&m)?
+    .Ok(wgsl)
+}
+
+// Compile once through the frontend & IR and emit SPIR-V 1.3 (all entry points), MSL, and WGSL.
 pub fn compile_all(src: string) -> Result<CompiledShader, string> {
     m := check(src)?
     mut entries: []EntrySpirv = []
@@ -155,7 +164,8 @@ pub fn compile_all(src: string) -> Result<CompiledShader, string> {
         }
     }
     msl := msl_emit.emit_module(&m)?
-    res := CompiledShader { entries: move entries, msl: msl }
+    wgsl := wgsl_emit.emit_module(&m)?
+    res := CompiledShader { entries: move entries, msl: msl, wgsl: wgsl }
     .Ok(res)
 }
 

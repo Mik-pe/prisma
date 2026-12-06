@@ -1,4 +1,4 @@
-// End-to-End Verification Suite for Prisma (Lexer -> Parser -> Checker/IR -> SPIR-V 1.3 + Disassembler + Apple MSL).
+// End-to-End Verification Suite for Prisma (Lexer -> Parser -> Checker/IR -> SPIR-V 1.3 + Disassembler + Apple MSL + WebGPU WGSL).
 
 capability filesystem, unsafe
 
@@ -87,19 +87,20 @@ fn read_example(rel_path: string) -> string {
     }
 }
 
-fn compile_and_check_example(name: string, rel_path: string, expected_entries: i32) {
+fn compile_and_check_example(name: string, rel_path: string, expected_entries: i32) -> string {
     src := read_example(rel_path)
     compiled := match prisma.compile_all(src) {
         .Ok(c) => c,
         .Err(e) => {
             print(f"prisma.compile_all({name}) failed: {e}")
             assert(false)
-            return
+            return ""
         },
     }
     assert(i32(compiled.entries.len) == expected_entries, f"{name}: expected {expected_entries} entries, got {compiled.entries.len}")
     assert(compiled.msl.len > 64, f"{name}: MSL output too short")
     assert(text.contains(compiled.msl, "#include <metal_stdlib>"))
+    assert(compiled.wgsl.len > 64, f"{name}: WGSL output too short")
 
     for i in 0..i32(compiled.entries.len) {
         ent := &compiled.entries[i]
@@ -107,6 +108,7 @@ fn compile_and_check_example(name: string, rel_path: string, expected_entries: i
         assert(ent.words[0] == prisma.SPV_MAGIC, f"{name}::{ent.name}: bad SPIR-V magic")
         assert(ent.words[1] == prisma.SPV_VERSION_1_3, f"{name}::{ent.name}: bad SPIR-V version")
         assert(ent.bytes.len == ent.words.len * 4)
+        assert(text.contains(compiled.wgsl, f"fn {ent.name}("), f"{name}: WGSL missing entry {ent.name}")
 
         dis := match prisma.disassemble_spirv(&ent.words) {
             .Ok(s) => s,
@@ -126,26 +128,53 @@ fn compile_and_check_example(name: string, rel_path: string, expected_entries: i
     }
 
     validate_msl_on_macos(name, compiled.msl)
+    compiled.wgsl
 }
 
 @test
 fn test_example_triangle_end_to_end() {
-    compile_and_check_example("triangle", "examples/triangle.prisma", 2)
+    wgsl := compile_and_check_example("triangle", "examples/triangle.prisma", 2)
+    assert(text.contains(wgsl, "@builtin(position) pos: vec4<f32>,"))
+    assert(text.contains(wgsl, "@location(0) color: vec3<f32>,"))
+    assert(text.contains(wgsl, "@vertex\nfn vs_main(@builtin(vertex_index) vid: u32) -> VsOut"))
+    assert(text.contains(wgsl, "return VsOut(vec4<f32>(p, 0.0, 1.0), c);"))
+    assert(text.contains(wgsl, "@fragment\nfn fs_main(in: VsOut) -> @location(0) vec4<f32>"))
 }
 
 @test
 fn test_example_sdf_ui_end_to_end() {
-    compile_and_check_example("sdf_ui", "examples/sdf_ui.prisma", 2)
+    wgsl := compile_and_check_example("sdf_ui", "examples/sdf_ui.prisma", 2)
+    assert(text.contains(wgsl, "@interpolate(flat) @location(1) rect_idx: u32,"))
+    assert(text.contains(wgsl, "@group(0) @binding(15) var<uniform> push: Viewport;"))
+    assert(text.contains(wgsl, "@group(0) @binding(0) var<storage, read> rects: array<SdfRect>;"))
+    assert(text.contains(wgsl, "fn sd_rounded_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32"))
+    assert(text.contains(wgsl, "@builtin(instance_index) iid: u32"))
+    assert(text.contains(wgsl, "discard;"))
 }
 
 @test
 fn test_example_glass_blur_end_to_end() {
-    compile_and_check_example("glass_blur", "examples/glass_blur.prisma", 1)
+    wgsl := compile_and_check_example("glass_blur", "examples/glass_blur.prisma", 1)
+    assert(text.contains(wgsl, "@group(0) @binding(15) var<uniform> push: BlurParams;"))
+    assert(text.contains(wgsl, "@group(0) @binding(0) var src_tex: texture_storage_2d<rgba8unorm, read>;"))
+    assert(text.contains(wgsl, "@group(0) @binding(1) var dst_tex: texture_storage_2d<rgba8unorm, write>;"))
+    assert(text.contains(wgsl, "@compute @workgroup_size(8, 8, 1)"))
+    assert(text.contains(wgsl, "@builtin(global_invocation_id) gid: vec3<u32>"))
+    assert(text.contains(wgsl, "textureDimensions(src_tex)"))
+    assert(text.contains(wgsl, "textureLoad(src_tex, coord)"))
+    assert(text.contains(wgsl, "textureStore(dst_tex, gid.xy, result);"))
+    assert(text.contains(wgsl, "for (; (i <= radius); i = (i + 1))"))
 }
 
 @test
 fn test_example_mesh_pbr_end_to_end() {
-    compile_and_check_example("mesh_pbr", "examples/mesh_pbr.prisma", 2)
+    wgsl := compile_and_check_example("mesh_pbr", "examples/mesh_pbr.prisma", 2)
+    assert(text.contains(wgsl, "mvp: mat4x4<f32>,"))
+    assert(text.contains(wgsl, "@group(0) @binding(0) var<uniform> frame: FrameUniforms;"))
+    assert(text.contains(wgsl, "@group(0) @binding(1) var albedo_tex: texture_2d<f32>;"))
+    assert(text.contains(wgsl, "@group(0) @binding(2) var linear_samp: sampler;"))
+    assert(text.contains(wgsl, "@location(0) pos: vec3<f32>,"))
+    assert(text.contains(wgsl, "textureSample(albedo_tex, linear_samp, in.uv)"))
 }
 
 @test
@@ -162,7 +191,17 @@ fn test_single_entry_and_error_diagnostics() {
 
     // Syntax error should return an Err
     assert(prisma.compile_msl("fn broken( { }").is_err())
+    assert(prisma.compile_wgsl("fn broken( { }").is_err())
 
     // Type error should return an Err
     assert(prisma.compile_spirv("@fragment fn fs() -> @location(0) vec4 { return 42; }", "fs").is_err())
+    assert(prisma.compile_wgsl("@fragment fn fs() -> @location(0) vec4 { return 42; }").is_err())
+
+    // Single-target WGSL compilation smoke check
+    wgsl := match prisma.compile_wgsl(src) {
+        .Ok(s) => s,
+        .Err(e) => { print(f"compile_wgsl failed: {e}"); assert(false); return },
+    }
+    assert(text.contains(wgsl, "@vertex"))
+    assert(text.contains(wgsl, "@fragment"))
 }
