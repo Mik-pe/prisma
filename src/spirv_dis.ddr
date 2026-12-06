@@ -1,0 +1,657 @@
+// SPIR-V 1.3 Disassembler for Prisma.
+// Decodes a SPIR-V binary word stream ([]u32) into readable SPIR-V assembly text.
+
+import std.bytes.utf8 as utf8
+import std.text as text
+import .spirv_defs as spv
+
+const OP_LOGICAL_EQUAL: u32     = 164
+const OP_LOGICAL_NOT_EQUAL: u32 = 165
+const OP_UNREACHABLE: u32       = 255
+
+fn hex_nibble(n: u32) -> string {
+    match n.bit_and(0xF) {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        9 => "9",
+        10 => "a",
+        11 => "b",
+        12 => "c",
+        13 => "d",
+        14 => "e",
+        _ => "f",
+    }
+}
+
+fn hex_u32(v: u32) -> string {
+    d7 := hex_nibble(v.shr(28))
+    d6 := hex_nibble(v.shr(24))
+    d5 := hex_nibble(v.shr(20))
+    d4 := hex_nibble(v.shr(16))
+    d3 := hex_nibble(v.shr(12))
+    d2 := hex_nibble(v.shr(8))
+    d1 := hex_nibble(v.shr(4))
+    d0 := hex_nibble(v)
+    f"0x{d7}{d6}{d5}{d4}{d3}{d2}{d1}{d0}"
+}
+
+struct DecodedStr {
+    text: string,
+    words_used: i32,
+}
+
+fn decode_spv_string(words: &[]u32, start: i32, end: i32) -> DecodedStr {
+    mut bytes: []u8 = []
+    mut idx := start
+    mut done := false
+    while idx < end && !done {
+        w := words[idx]
+        idx = idx + 1
+        b0 := u8(w.bit_and(0xFF))
+        if b0 == 0 {
+            done = true
+        } else {
+            bytes.push(b0)
+            b1 := u8(w.shr(8).bit_and(0xFF))
+            if b1 == 0 {
+                done = true
+            } else {
+                bytes.push(b1)
+                b2 := u8(w.shr(16).bit_and(0xFF))
+                if b2 == 0 {
+                    done = true
+                } else {
+                    bytes.push(b2)
+                    b3 := u8(w.shr(24).bit_and(0xFF))
+                    if b3 == 0 {
+                        done = true
+                    } else {
+                        bytes.push(b3)
+                    }
+                }
+            }
+        }
+    }
+    decoded := match utf8.decode(&bytes) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+    DecodedStr {
+        text: decoded,
+        words_used: idx - start,
+    }
+}
+
+fn cap_name(cap: u32) -> string {
+    match cap {
+        0 => "Matrix",
+        1 => "Shader",
+        50 => "ImageQuery",
+        55 => "StorageImageReadWithoutFormat",
+        56 => "StorageImageWriteWithoutFormat",
+        _ => f"{cap}",
+    }
+}
+
+fn addr_model_name(m: u32) -> string {
+    match m {
+        0 => "Logical",
+        1 => "Physical32",
+        2 => "Physical64",
+        _ => f"{m}",
+    }
+}
+
+fn mem_model_name(m: u32) -> string {
+    match m {
+        0 => "Simple",
+        1 => "GLSL450",
+        2 => "OpenCL",
+        _ => f"{m}",
+    }
+}
+
+fn exec_model_name(m: u32) -> string {
+    match m {
+        0 => "Vertex",
+        4 => "Fragment",
+        5 => "GLCompute",
+        _ => f"{m}",
+    }
+}
+
+fn exec_mode_name(m: u32) -> string {
+    match m {
+        7 => "OriginUpperLeft",
+        17 => "LocalSize",
+        _ => f"{m}",
+    }
+}
+
+fn storage_class_name(sc: u32) -> string {
+    match sc {
+        0 => "UniformConstant",
+        1 => "Input",
+        2 => "Uniform",
+        3 => "Output",
+        4 => "Workgroup",
+        6 => "Private",
+        7 => "Function",
+        9 => "PushConstant",
+        12 => "StorageBuffer",
+        _ => f"{sc}",
+    }
+}
+
+fn dim_name(d: u32) -> string {
+    match d {
+        0 => "1D",
+        1 => "2D",
+        2 => "3D",
+        3 => "Cube",
+        4 => "Rect",
+        5 => "Buffer",
+        _ => f"{d}",
+    }
+}
+
+fn img_fmt_name(f_id: u32) -> string {
+    match f_id {
+        0 => "Unknown",
+        1 => "Rgba32f",
+        2 => "Rgba16f",
+        3 => "R32f",
+        4 => "Rgba8",
+        _ => f"{f_id}",
+    }
+}
+
+fn decoration_name(d: u32) -> string {
+    match d {
+        2 => "Block",
+        5 => "ColMajor",
+        6 => "ArrayStride",
+        7 => "MatrixStride",
+        11 => "BuiltIn",
+        14 => "Flat",
+        24 => "NonWritable",
+        25 => "NonReadable",
+        30 => "Location",
+        33 => "Binding",
+        34 => "DescriptorSet",
+        35 => "Offset",
+        _ => f"{d}",
+    }
+}
+
+fn builtin_name(b: u32) -> string {
+    match b {
+        0 => "Position",
+        15 => "FragCoord",
+        17 => "FrontFacing",
+        24 => "NumWorkgroups",
+        26 => "WorkgroupId",
+        27 => "LocalInvocationId",
+        28 => "GlobalInvocationId",
+        42 => "VertexIndex",
+        43 => "InstanceIndex",
+        _ => f"{b}",
+    }
+}
+
+fn glsl_ext_name(op: u32) -> string {
+    match op {
+        1 => "Round",
+        3 => "Trunc",
+        4 => "FAbs",
+        5 => "SAbs",
+        6 => "FSign",
+        7 => "SSign",
+        8 => "Floor",
+        9 => "Ceil",
+        10 => "Fract",
+        11 => "Radians",
+        12 => "Degrees",
+        13 => "Sin",
+        14 => "Cos",
+        15 => "Tan",
+        16 => "Asin",
+        17 => "Acos",
+        18 => "Atan",
+        25 => "Atan2",
+        26 => "Pow",
+        27 => "Exp",
+        28 => "Log",
+        29 => "Exp2",
+        30 => "Log2",
+        31 => "Sqrt",
+        32 => "InverseSqrt",
+        37 => "FMin",
+        38 => "UMin",
+        39 => "SMin",
+        40 => "FMax",
+        41 => "UMax",
+        42 => "SMax",
+        43 => "FClamp",
+        44 => "UClamp",
+        45 => "SClamp",
+        46 => "FMix",
+        48 => "Step",
+        49 => "SmoothStep",
+        50 => "Fma",
+        66 => "Length",
+        67 => "Distance",
+        68 => "Cross",
+        69 => "Normalize",
+        71 => "Reflect",
+        72 => "Refract",
+        _ => f"{op}",
+    }
+}
+
+fn fn_ctrl_name(c: u32) -> string {
+    if c == 0 { "None" } else { hex_u32(c) }
+}
+
+fn ctrl_name(c: u32) -> string {
+    if c == 0 { "None" } else { hex_u32(c) }
+}
+
+fn img_operands_name(mask: u32) -> string {
+    if mask == 0 {
+        "None"
+    } else if mask == spv.IMG_OP_LOD {
+        "Lod"
+    } else {
+        hex_u32(mask)
+    }
+}
+
+fn std_id_op_name(opcode: u32) -> string {
+    match opcode {
+        1 => "OpUndef",
+        41 => "OpConstantTrue",
+        42 => "OpConstantFalse",
+        44 => "OpConstantComposite",
+        46 => "OpConstantNull",
+        55 => "OpFunctionParameter",
+        57 => "OpFunctionCall",
+        61 => "OpLoad",
+        65 => "OpAccessChain",
+        80 => "OpCompositeConstruct",
+        86 => "OpSampledImage",
+        87 => "OpImageSampleImplicitLod",
+        98 => "OpImageRead",
+        103 => "OpImageQuerySizeLod",
+        104 => "OpImageQuerySize",
+        109 => "OpConvertFToU",
+        110 => "OpConvertFToS",
+        111 => "OpConvertSToF",
+        112 => "OpConvertUToF",
+        124 => "OpBitcast",
+        126 => "OpSNegate",
+        127 => "OpFNegate",
+        128 => "OpIAdd",
+        129 => "OpFAdd",
+        130 => "OpISub",
+        131 => "OpFSub",
+        132 => "OpIMul",
+        133 => "OpFMul",
+        134 => "OpUDiv",
+        135 => "OpSDiv",
+        136 => "OpFDiv",
+        137 => "OpUMod",
+        138 => "OpSRem",
+        140 => "OpFRem",
+        142 => "OpVectorTimesScalar",
+        143 => "OpMatrixTimesScalar",
+        144 => "OpVectorTimesMatrix",
+        145 => "OpMatrixTimesVector",
+        146 => "OpMatrixTimesMatrix",
+        148 => "OpDot",
+        164 => "OpLogicalEqual",
+        165 => "OpLogicalNotEqual",
+        166 => "OpLogicalOr",
+        167 => "OpLogicalAnd",
+        168 => "OpLogicalNot",
+        169 => "OpSelect",
+        170 => "OpIEqual",
+        171 => "OpINotEqual",
+        172 => "OpUGreaterThan",
+        173 => "OpSGreaterThan",
+        174 => "OpUGreaterThanEqual",
+        175 => "OpSGreaterThanEqual",
+        176 => "OpULessThan",
+        177 => "OpSLessThan",
+        178 => "OpULessThanEqual",
+        179 => "OpSLessThanEqual",
+        180 => "OpFOrdEqual",
+        183 => "OpFUnordNotEqual",
+        184 => "OpFOrdLessThan",
+        186 => "OpFOrdGreaterThan",
+        188 => "OpFOrdLessThanEqual",
+        190 => "OpFOrdGreaterThanEqual",
+        194 => "OpShiftRightLogical",
+        195 => "OpShiftRightArithmetic",
+        196 => "OpShiftLeftLogical",
+        197 => "OpBitwiseOr",
+        198 => "OpBitwiseXor",
+        199 => "OpBitwiseAnd",
+        200 => "OpNot",
+        207 => "OpDPdx",
+        208 => "OpDPdy",
+        209 => "OpFwidth",
+        _ => "",
+    }
+}
+
+fn contains_u32(arr: &[]u32, val: u32) -> bool {
+    for i in 0..i32(arr.len) {
+        if arr[i] == val { return true }
+    }
+    false
+}
+
+fn format_id_list(words: &[]u32, start: i32, end: i32) -> string {
+    mut s := ""
+    for i in start..end {
+        s = f"{s} %{words[i]}"
+    }
+    s
+}
+
+fn format_lit_list(words: &[]u32, start: i32, end: i32) -> string {
+    mut s := ""
+    for i in start..end {
+        s = f"{s} {words[i]}"
+    }
+    s
+}
+
+pub fn disassemble(words: &[]u32) -> Result<string, string> {
+    if i32(words.len) < 5 {
+        return .Err("SPIR-V binary too short (missing 5-word header)")
+    }
+    if words[0] != spv.SPV_MAGIC {
+        return .Err(f"invalid SPIR-V magic: {hex_u32(words[0])}")
+    }
+
+    ver := words[1]
+    ver_major := ver.shr(16).bit_and(0xFF)
+    ver_minor := ver.shr(8).bit_and(0xFF)
+    gen_id := words[2]
+    bound := words[3]
+    schema := words[4]
+
+    mut lines: []string = []
+    lines.push("; SPIR-V")
+    lines.push(f"; Version: {ver_major}.{ver_minor}")
+    lines.push(f"; Generator: {hex_u32(gen_id)}")
+    lines.push(f"; Bound: {bound}")
+    lines.push(f"; Schema: {schema}")
+
+    mut float_types: []u32 = []
+    mut idx := 5
+    total := i32(words.len)
+
+    while idx < total {
+        hdr := words[idx]
+        wc := i32(hdr.shr(16))
+        op := hdr.bit_and(0xFFFF)
+        if wc < 1 || idx + wc > total {
+            return .Err(f"invalid instruction word count {wc} at word {idx}")
+        }
+        end := idx + wc
+
+        line := if op == spv.OP_NOP {
+            "OpNop"
+        } else if op == spv.OP_CAPABILITY && wc >= 2 {
+            f"OpCapability {cap_name(words[idx + 1])}"
+        } else if op == spv.OP_EXT_INST_IMPORT && wc >= 3 {
+            res := words[idx + 1]
+            ds := decode_spv_string(words, idx + 2, end)
+            f"%{res} = OpExtInstImport \"{ds.text}\""
+        } else if op == spv.OP_MEMORY_MODEL && wc >= 3 {
+            f"OpMemoryModel {addr_model_name(words[idx + 1])} {mem_model_name(words[idx + 2])}"
+        } else if op == spv.OP_ENTRY_POINT && wc >= 4 {
+            em := exec_model_name(words[idx + 1])
+            fn_id := words[idx + 2]
+            ds := decode_spv_string(words, idx + 3, end)
+            iface := format_id_list(words, idx + 3 + ds.words_used, end)
+            f"OpEntryPoint {em} %{fn_id} \"{ds.text}\"{iface}"
+        } else if op == spv.OP_EXECUTION_MODE && wc >= 3 {
+            fn_id := words[idx + 1]
+            mode := exec_mode_name(words[idx + 2])
+            lits := format_lit_list(words, idx + 3, end)
+            f"OpExecutionMode %{fn_id} {mode}{lits}"
+        } else if op == spv.OP_NAME && wc >= 3 {
+            target := words[idx + 1]
+            ds := decode_spv_string(words, idx + 2, end)
+            f"OpName %{target} \"{ds.text}\""
+        } else if op == spv.OP_MEMBER_NAME && wc >= 4 {
+            target := words[idx + 1]
+            member := words[idx + 2]
+            ds := decode_spv_string(words, idx + 3, end)
+            f"OpMemberName %{target} {member} \"{ds.text}\""
+        } else if op == spv.OP_DECORATE && wc >= 3 {
+            target := words[idx + 1]
+            dec := words[idx + 2]
+            if dec == spv.DEC_BUILTIN && wc >= 4 {
+                f"OpDecorate %{target} BuiltIn {builtin_name(words[idx + 3])}"
+            } else {
+                lits := format_lit_list(words, idx + 3, end)
+                f"OpDecorate %{target} {decoration_name(dec)}{lits}"
+            }
+        } else if op == spv.OP_MEMBER_DECORATE && wc >= 4 {
+            target := words[idx + 1]
+            member := words[idx + 2]
+            dec := words[idx + 3]
+            if dec == spv.DEC_BUILTIN && wc >= 5 {
+                f"OpMemberDecorate %{target} {member} BuiltIn {builtin_name(words[idx + 4])}"
+            } else {
+                lits := format_lit_list(words, idx + 4, end)
+                f"OpMemberDecorate %{target} {member} {decoration_name(dec)}{lits}"
+            }
+        } else if op == spv.OP_TYPE_VOID && wc >= 2 {
+            f"%{words[idx + 1]} = OpTypeVoid"
+        } else if op == spv.OP_TYPE_BOOL && wc >= 2 {
+            f"%{words[idx + 1]} = OpTypeBool"
+        } else if op == spv.OP_TYPE_INT && wc >= 4 {
+            f"%{words[idx + 1]} = OpTypeInt {words[idx + 2]} {words[idx + 3]}"
+        } else if op == spv.OP_TYPE_FLOAT && wc >= 3 {
+            float_types.push(words[idx + 1])
+            f"%{words[idx + 1]} = OpTypeFloat {words[idx + 2]}"
+        } else if op == spv.OP_TYPE_VECTOR && wc >= 4 {
+            f"%{words[idx + 1]} = OpTypeVector %{words[idx + 2]} {words[idx + 3]}"
+        } else if op == spv.OP_TYPE_MATRIX && wc >= 4 {
+            f"%{words[idx + 1]} = OpTypeMatrix %{words[idx + 2]} {words[idx + 3]}"
+        } else if op == spv.OP_TYPE_IMAGE && wc >= 9 {
+            f"%{words[idx + 1]} = OpTypeImage %{words[idx + 2]} {dim_name(words[idx + 3])} {words[idx + 4]} {words[idx + 5]} {words[idx + 6]} {words[idx + 7]} {img_fmt_name(words[idx + 8])}"
+        } else if op == spv.OP_TYPE_SAMPLER && wc >= 2 {
+            f"%{words[idx + 1]} = OpTypeSampler"
+        } else if op == spv.OP_TYPE_SAMPLED_IMAGE && wc >= 3 {
+            f"%{words[idx + 1]} = OpTypeSampledImage %{words[idx + 2]}"
+        } else if op == spv.OP_TYPE_ARRAY && wc >= 4 {
+            f"%{words[idx + 1]} = OpTypeArray %{words[idx + 2]} %{words[idx + 3]}"
+        } else if op == spv.OP_TYPE_RUNTIME_ARRAY && wc >= 3 {
+            f"%{words[idx + 1]} = OpTypeRuntimeArray %{words[idx + 2]}"
+        } else if op == spv.OP_TYPE_STRUCT && wc >= 2 {
+            members := format_id_list(words, idx + 2, end)
+            f"%{words[idx + 1]} = OpTypeStruct{members}"
+        } else if op == spv.OP_TYPE_POINTER && wc >= 4 {
+            f"%{words[idx + 1]} = OpTypePointer {storage_class_name(words[idx + 2])} %{words[idx + 3]}"
+        } else if op == spv.OP_TYPE_FUNCTION && wc >= 3 {
+            params := format_id_list(words, idx + 3, end)
+            f"%{words[idx + 1]} = OpTypeFunction %{words[idx + 2]}{params}"
+        } else if op == spv.OP_CONSTANT && wc >= 4 {
+            ty_id := words[idx + 1]
+            res := words[idx + 2]
+            bits := words[idx + 3]
+            if contains_u32(&float_types, ty_id) {
+                f"%{res} = OpConstant %{ty_id} {hex_u32(bits)}"
+            } else {
+                f"%{res} = OpConstant %{ty_id} {bits}"
+            }
+        } else if op == spv.OP_VARIABLE && wc >= 4 {
+            ty_id := words[idx + 1]
+            res := words[idx + 2]
+            sc := storage_class_name(words[idx + 3])
+            extra := format_id_list(words, idx + 4, end)
+            f"%{res} = OpVariable %{ty_id} {sc}{extra}"
+        } else if op == spv.OP_FUNCTION && wc >= 5 {
+            f"%{words[idx + 2]} = OpFunction %{words[idx + 1]} {fn_ctrl_name(words[idx + 3])} %{words[idx + 4]}"
+        } else if op == spv.OP_FUNCTION_END {
+            "OpFunctionEnd"
+        } else if op == spv.OP_STORE && wc >= 3 {
+            f"OpStore %{words[idx + 1]} %{words[idx + 2]}"
+        } else if op == spv.OP_ARRAY_LENGTH && wc >= 5 {
+            f"%{words[idx + 2]} = OpArrayLength %{words[idx + 1]} %{words[idx + 3]} {words[idx + 4]}"
+        } else if op == spv.OP_VECTOR_SHUFFLE && wc >= 5 {
+            comps := format_lit_list(words, idx + 5, end)
+            f"%{words[idx + 2]} = OpVectorShuffle %{words[idx + 1]} %{words[idx + 3]} %{words[idx + 4]}{comps}"
+        } else if op == spv.OP_COMPOSITE_EXTRACT && wc >= 4 {
+            indices := format_lit_list(words, idx + 4, end)
+            f"%{words[idx + 2]} = OpCompositeExtract %{words[idx + 1]} %{words[idx + 3]}{indices}"
+        } else if op == spv.OP_COMPOSITE_INSERT && wc >= 5 {
+            indices := format_lit_list(words, idx + 5, end)
+            f"%{words[idx + 2]} = OpCompositeInsert %{words[idx + 1]} %{words[idx + 3]} %{words[idx + 4]}{indices}"
+        } else if op == spv.OP_EXT_INST && wc >= 5 {
+            ty_id := words[idx + 1]
+            res := words[idx + 2]
+            set_id := words[idx + 3]
+            ext_op := glsl_ext_name(words[idx + 4])
+            args := format_id_list(words, idx + 5, end)
+            f"%{res} = OpExtInst %{ty_id} %{set_id} {ext_op}{args}"
+        } else if op == spv.OP_IMAGE_SAMPLE_EXPLICIT_LOD && wc >= 6 {
+            ty_id := words[idx + 1]
+            res := words[idx + 2]
+            simg := words[idx + 3]
+            coord := words[idx + 4]
+            mask := img_operands_name(words[idx + 5])
+            rest := format_id_list(words, idx + 6, end)
+            f"%{res} = OpImageSampleExplicitLod %{ty_id} %{simg} %{coord} {mask}{rest}"
+        } else if op == spv.OP_IMAGE_FETCH && wc >= 5 {
+            ty_id := words[idx + 1]
+            res := words[idx + 2]
+            img := words[idx + 3]
+            coord := words[idx + 4]
+            if wc >= 6 {
+                mask := img_operands_name(words[idx + 5])
+                rest := format_id_list(words, idx + 6, end)
+                f"%{res} = OpImageFetch %{ty_id} %{img} %{coord} {mask}{rest}"
+            } else {
+                f"%{res} = OpImageFetch %{ty_id} %{img} %{coord}"
+            }
+        } else if op == spv.OP_IMAGE_WRITE && wc >= 4 {
+            f"OpImageWrite %{words[idx + 1]} %{words[idx + 2]} %{words[idx + 3]}"
+        } else if op == spv.OP_LOOP_MERGE && wc >= 4 {
+            f"OpLoopMerge %{words[idx + 1]} %{words[idx + 2]} {ctrl_name(words[idx + 3])}"
+        } else if op == spv.OP_SELECTION_MERGE && wc >= 3 {
+            f"OpSelectionMerge %{words[idx + 1]} {ctrl_name(words[idx + 2])}"
+        } else if op == spv.OP_LABEL && wc >= 2 {
+            f"%{words[idx + 1]} = OpLabel"
+        } else if op == spv.OP_BRANCH && wc >= 2 {
+            f"OpBranch %{words[idx + 1]}"
+        } else if op == spv.OP_BRANCH_CONDITIONAL && wc >= 4 {
+            f"OpBranchConditional %{words[idx + 1]} %{words[idx + 2]} %{words[idx + 3]}"
+        } else if op == spv.OP_KILL {
+            "OpKill"
+        } else if op == spv.OP_RETURN {
+            "OpReturn"
+        } else if op == spv.OP_RETURN_VALUE && wc >= 2 {
+            f"OpReturnValue %{words[idx + 1]}"
+        } else if op == OP_UNREACHABLE {
+            "OpUnreachable"
+        } else {
+            name := std_id_op_name(op)
+            if name != "" && wc >= 3 {
+                ty_id := words[idx + 1]
+                res := words[idx + 2]
+                rest := format_id_list(words, idx + 3, end)
+                f"%{res} = {name} %{ty_id}{rest}"
+            } else {
+                lits := format_lit_list(words, idx + 1, end)
+                f"OpUnknown({op}){lits}"
+            }
+        }
+
+        lines.push(move line)
+        idx = end
+    }
+
+    mut out := ""
+    for i in 0..i32(lines.len) {
+        if i > 0 {
+            out = f"{out}\n{lines[i]}"
+        } else {
+            out = lines[i].clone()
+        }
+    }
+    .Ok(move out)
+}
+
+@test
+fn test_disassemble_minimal() {
+    mut words: []u32 = [
+        spv.SPV_MAGIC,
+        spv.SPV_VERSION_1_3,
+        spv.SPV_GENERATOR_ID,
+        5,
+        0,
+        spv.encode_op(spv.OP_CAPABILITY, 2), spv.CAP_SHADER,
+        spv.encode_op(spv.OP_MEMORY_MODEL, 3), spv.ADDR_LOGICAL, spv.MEM_GLSL450,
+        spv.encode_op(spv.OP_TYPE_VOID, 2), 1,
+        spv.encode_op(spv.OP_TYPE_FUNCTION, 3), 2, 1,
+        spv.encode_op(spv.OP_FUNCTION, 5), 1, 3, spv.FN_CTRL_NONE, 2,
+        spv.encode_op(spv.OP_LABEL, 2), 4,
+        spv.encode_op(spv.OP_RETURN, 1),
+        spv.encode_op(spv.OP_FUNCTION_END, 1),
+    ]
+    res := disassemble(&words)
+    assert(res.is_ok())
+    asm := res.unwrap()
+    assert(text.contains(asm, "; SPIR-V"))
+    assert(text.contains(asm, "; Version: 1.3"))
+    assert(text.contains(asm, "OpCapability Shader"))
+    assert(text.contains(asm, "OpMemoryModel Logical GLSL450"))
+    assert(text.contains(asm, "%3 = OpFunction %1 None %2"))
+}
+
+@test
+fn test_disassemble_errors_and_strings() {
+    short: []u32 = [spv.SPV_MAGIC]
+    assert(disassemble(&short).is_err())
+
+    bad_magic: []u32 = [0x12345678, spv.SPV_VERSION_1_3, 0, 1, 0]
+    assert(disassemble(&bad_magic).is_err())
+
+    // "main" = 0x6e69616d, 0x00000000 (2 words)
+    mut words: []u32 = [
+        spv.SPV_MAGIC,
+        spv.SPV_VERSION_1_3,
+        spv.SPV_GENERATOR_ID,
+        10,
+        0,
+        spv.encode_op(spv.OP_CAPABILITY, 2), spv.CAP_SHADER,
+        spv.encode_op(spv.OP_MEMORY_MODEL, 3), spv.ADDR_LOGICAL, spv.MEM_GLSL450,
+        spv.encode_op(spv.OP_ENTRY_POINT, 5), spv.EXEC_MODEL_GLCOMPUTE, 2, 0x6e69616d, 0,
+        spv.encode_op(spv.OP_EXECUTION_MODE, 6), 2, spv.EXEC_MODE_LOCAL_SIZE, 64, 1, 1,
+        spv.encode_op(spv.OP_DECORATE, 4), 5, spv.DEC_BUILTIN, spv.BUILTIN_GLOBAL_INVOCATION_ID,
+        spv.encode_op(spv.OP_EXT_INST, 6), 3, 4, 1, spv.GLSL_NORMALIZE, 6,
+    ]
+    res := disassemble(&words)
+    assert(res.is_ok())
+    asm := res.unwrap()
+    assert(text.contains(asm, "OpEntryPoint GLCompute %2 \"main\""))
+    assert(text.contains(asm, "OpExecutionMode %2 LocalSize 64 1 1"))
+    assert(text.contains(asm, "OpDecorate %5 BuiltIn GlobalInvocationId"))
+    assert(text.contains(asm, "%4 = OpExtInst %3 %1 Normalize %6"))
+    assert(!text.contains(asm, "OpUnknown"))
+}

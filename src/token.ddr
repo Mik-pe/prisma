@@ -1,0 +1,88 @@
+// Token definitions for the Prisma Shading Language (.prisma).
+
+@derive(Eq, Hash, Display)
+pub enum TokenKind {
+    // Literals & identifiers
+    Ident,
+    IntLit,
+    FloatLit,
+
+    // Keywords
+    KwStruct,
+    KwFn,
+    KwConst,
+    KwLet,
+    KwVar,
+    KwIf,
+    KwElse,
+    KwWhile,
+    KwFor,
+    KwReturn,
+    KwBreak,
+    KwContinue,
+    KwDiscard,
+    KwTrue,
+    KwFalse,
+
+    // Punctuation & delimiters
+    At,         // @
+    LParen,     // (
+    RParen,     // )
+    LBrace,     // {
+    RBrace,     // }
+    LBracket,   // [
+    RBracket,   // ]
+    Comma,      // ,
+    Dot,        // .
+    Colon,      // :
+    Semicolon,  // ;
+    Arrow,      // ->
+
+    // Operators
+    Plus,       // +
+    Minus,      // -
+    Star,       // *
+    Slash,      // /
+    Percent,    // %
+    Eq,         // =
+    PlusEq,     // +=
+    MinusEq,    // -=
+    StarEq,     // *=
+    SlashEq,    // /=
+    EqEq,       // ==
+    NotEq,      // !=
+    Lt,         // <
+    LtEq,       // <=
+    Gt,         // >
+    GtEq,       // >=
+    AndAnd,     // &&
+    OrOr,       // ||
+    Bang,       // !
+    Amp,        // &
+    Pipe,       // |
+    Caret,      // ^
+    Tilde,      // ~
+    Shl,        // <<
+    Shr,        // >>
+
+    Eof,
+}
+
+pub struct Span {
+    start: i32,
+    end: i32,
+    line: i32,
+    col: i32,
+}
+
+impl Span {
+    pub fn zero() -> Self {
+        Self { start: 0, end: 0, line: 1, col: 1 }
+    }
+}
+
+pub struct Token {
+    kind: TokenKind,
+    text: string,
+    span: Span,
+}

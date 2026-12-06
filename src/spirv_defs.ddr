@@ -1,0 +1,265 @@
+// SPIR-V 1.3 Specification Constants, Opcodes, Decorations, and GLSL.std.450 Extended Instructions.
+
+pub const SPV_MAGIC: u32          = 0x07230203
+pub const SPV_VERSION_1_3: u32    = 0x00010300
+pub const SPV_GENERATOR_ID: u32   = 0x00505200 // "PR" (Prisma)
+
+// Capabilities
+pub const CAP_MATRIX: u32                     = 0
+pub const CAP_SHADER: u32                     = 1
+pub const CAP_IMAGE_QUERY: u32                = 50
+pub const CAP_STORAGE_IMAGE_READ_NO_FMT: u32  = 55
+pub const CAP_STORAGE_IMAGE_WRITE_NO_FMT: u32 = 56
+
+// Addressing & Memory Models
+pub const ADDR_LOGICAL: u32  = 0
+pub const MEM_GLSL450: u32   = 1
+
+// Execution Models
+pub const EXEC_MODEL_VERTEX: u32     = 0
+pub const EXEC_MODEL_FRAGMENT: u32   = 4
+pub const EXEC_MODEL_GLCOMPUTE: u32  = 5
+
+// Execution Modes
+pub const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7
+pub const EXEC_MODE_LOCAL_SIZE: u32        = 17
+
+// Storage Classes
+pub const SC_UNIFORM_CONSTANT: u32 = 0
+pub const SC_INPUT: u32            = 1
+pub const SC_UNIFORM: u32          = 2
+pub const SC_OUTPUT: u32           = 3
+pub const SC_WORKGROUP: u32        = 4
+pub const SC_PRIVATE: u32          = 6
+pub const SC_FUNCTION: u32         = 7
+pub const SC_PUSH_CONSTANT: u32    = 9
+pub const SC_STORAGE_BUFFER: u32   = 12
+
+// Image Dimensions & Formats
+pub const DIM_2D: u32              = 1
+pub const IMG_FMT_UNKNOWN: u32     = 0
+pub const IMG_FMT_RGBA8: u32       = 4
+
+// Function Control
+pub const FN_CTRL_NONE: u32        = 0
+
+// Selection & Loop Control
+pub const SEL_CTRL_NONE: u32       = 0
+pub const LOOP_CTRL_NONE: u32      = 0
+
+// Image Operands
+pub const IMG_OP_LOD: u32          = 0x02
+
+// Decorations
+pub const DEC_BLOCK: u32           = 2
+pub const DEC_COL_MAJOR: u32       = 5
+pub const DEC_ARRAY_STRIDE: u32    = 6
+pub const DEC_MATRIX_STRIDE: u32   = 7
+pub const DEC_BUILTIN: u32         = 11
+pub const DEC_FLAT: u32            = 14
+pub const DEC_NON_WRITABLE: u32    = 24
+pub const DEC_NON_READABLE: u32    = 25
+pub const DEC_LOCATION: u32        = 30
+pub const DEC_BINDING: u32         = 33
+pub const DEC_DESCRIPTOR_SET: u32  = 34
+pub const DEC_OFFSET: u32          = 35
+
+// BuiltIns
+pub const BUILTIN_POSITION: u32             = 0
+pub const BUILTIN_FRAG_COORD: u32           = 15
+pub const BUILTIN_FRONT_FACING: u32         = 17
+pub const BUILTIN_NUM_WORKGROUPS: u32       = 24
+pub const BUILTIN_WORKGROUP_ID: u32         = 26
+pub const BUILTIN_LOCAL_INVOCATION_ID: u32  = 27
+pub const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28
+pub const BUILTIN_VERTEX_INDEX: u32         = 42
+pub const BUILTIN_INSTANCE_INDEX: u32       = 43
+
+// Core SPIR-V Opcodes
+pub const OP_NOP: u32                        = 0
+pub const OP_UNDEF: u32                      = 1
+pub const OP_NAME: u32                       = 5
+pub const OP_MEMBER_NAME: u32                = 6
+pub const OP_EXT_INST_IMPORT: u32            = 11
+pub const OP_EXT_INST: u32                   = 12
+pub const OP_MEMORY_MODEL: u32               = 14
+pub const OP_ENTRY_POINT: u32                = 15
+pub const OP_EXECUTION_MODE: u32             = 16
+pub const OP_CAPABILITY: u32                 = 17
+
+// Type Declarations
+pub const OP_TYPE_VOID: u32                  = 19
+pub const OP_TYPE_BOOL: u32                  = 20
+pub const OP_TYPE_INT: u32                   = 21
+pub const OP_TYPE_FLOAT: u32                 = 22
+pub const OP_TYPE_VECTOR: u32                = 23
+pub const OP_TYPE_MATRIX: u32                = 24
+pub const OP_TYPE_IMAGE: u32                 = 25
+pub const OP_TYPE_SAMPLER: u32               = 26
+pub const OP_TYPE_SAMPLED_IMAGE: u32         = 27
+pub const OP_TYPE_ARRAY: u32                 = 28
+pub const OP_TYPE_RUNTIME_ARRAY: u32         = 29
+pub const OP_TYPE_STRUCT: u32                = 30
+pub const OP_TYPE_POINTER: u32               = 32
+pub const OP_TYPE_FUNCTION: u32              = 33
+
+// Constants
+pub const OP_CONSTANT_TRUE: u32              = 41
+pub const OP_CONSTANT_FALSE: u32             = 42
+pub const OP_CONSTANT: u32                   = 43
+pub const OP_CONSTANT_COMPOSITE: u32         = 44
+pub const OP_CONSTANT_NULL: u32              = 46
+
+// Functions & Variables
+pub const OP_FUNCTION: u32                   = 54
+pub const OP_FUNCTION_PARAMETER: u32         = 55
+pub const OP_FUNCTION_END: u32               = 56
+pub const OP_FUNCTION_CALL: u32              = 57
+pub const OP_VARIABLE: u32                   = 59
+pub const OP_LOAD: u32                       = 61
+pub const OP_STORE: u32                      = 62
+pub const OP_ACCESS_CHAIN: u32               = 65
+pub const OP_ARRAY_LENGTH: u32               = 68
+
+// Annotations
+pub const OP_DECORATE: u32                   = 71
+pub const OP_MEMBER_DECORATE: u32            = 72
+
+// Composite & Vector Operations
+pub const OP_VECTOR_SHUFFLE: u32             = 79
+pub const OP_COMPOSITE_CONSTRUCT: u32        = 80
+pub const OP_COMPOSITE_EXTRACT: u32          = 81
+pub const OP_COMPOSITE_INSERT: u32           = 82
+
+// Image Operations
+pub const OP_SAMPLED_IMAGE: u32              = 86
+pub const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u32  = 87
+pub const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u32  = 88
+pub const OP_IMAGE_FETCH: u32                = 95
+pub const OP_IMAGE_READ: u32                 = 98
+pub const OP_IMAGE_WRITE: u32                = 99
+pub const OP_IMAGE_QUERY_SIZE_LOD: u32       = 103
+pub const OP_IMAGE_QUERY_SIZE: u32           = 104
+
+// Conversions
+pub const OP_CONVERT_F_TO_U: u32             = 109
+pub const OP_CONVERT_F_TO_S: u32             = 110
+pub const OP_CONVERT_S_TO_F: u32             = 111
+pub const OP_CONVERT_U_TO_F: u32             = 112
+pub const OP_BITCAST: u32                    = 124
+
+// Arithmetic
+pub const OP_SNEGATE: u32                    = 126
+pub const OP_FNEGATE: u32                    = 127
+pub const OP_IADD: u32                       = 128
+pub const OP_FADD: u32                       = 129
+pub const OP_ISUB: u32                       = 130
+pub const OP_FSUB: u32                       = 131
+pub const OP_IMUL: u32                       = 132
+pub const OP_FMUL: u32                       = 133
+pub const OP_UDIV: u32                       = 134
+pub const OP_SDIV: u32                       = 135
+pub const OP_FDIV: u32                       = 136
+pub const OP_UMOD: u32                       = 137
+pub const OP_SREM: u32                       = 138
+pub const OP_FREM: u32                       = 140
+pub const OP_VECTOR_TIMES_SCALAR: u32        = 142
+pub const OP_MATRIX_TIMES_SCALAR: u32        = 143
+pub const OP_VECTOR_TIMES_MATRIX: u32        = 144
+pub const OP_MATRIX_TIMES_VECTOR: u32        = 145
+pub const OP_MATRIX_TIMES_MATRIX: u32        = 146
+pub const OP_DOT: u32                        = 148
+
+// Relational, Logical & Bitwise
+pub const OP_LOGICAL_OR: u32                 = 166
+pub const OP_LOGICAL_AND: u32                = 167
+pub const OP_LOGICAL_NOT: u32                = 168
+pub const OP_SELECT: u32                     = 169
+pub const OP_IEQUAL: u32                     = 170
+pub const OP_INOT_EQUAL: u32                 = 171
+pub const OP_UGREATER_THAN: u32              = 172
+pub const OP_SGREATER_THAN: u32              = 173
+pub const OP_UGREATER_THAN_EQUAL: u32        = 174
+pub const OP_SGREATER_THAN_EQUAL: u32        = 175
+pub const OP_ULESS_THAN: u32                 = 176
+pub const OP_SLESS_THAN: u32                 = 177
+pub const OP_ULESS_THAN_EQUAL: u32           = 178
+pub const OP_SLESS_THAN_EQUAL: u32           = 179
+pub const OP_FORD_EQUAL: u32                 = 180
+pub const OP_FUNORD_NOT_EQUAL: u32           = 183
+pub const OP_FORD_LESS_THAN: u32             = 184
+pub const OP_FORD_GREATER_THAN: u32          = 186
+pub const OP_FORD_LESS_THAN_EQUAL: u32       = 188
+pub const OP_FORD_GREATER_THAN_EQUAL: u32    = 190
+pub const OP_SHIFT_RIGHT_LOGICAL: u32        = 194
+pub const OP_SHIFT_RIGHT_ARITHMETIC: u32     = 195
+pub const OP_SHIFT_LEFT_LOGICAL: u32         = 196
+pub const OP_BITWISE_OR: u32                 = 197
+pub const OP_BITWISE_XOR: u32                = 198
+pub const OP_BITWISE_AND: u32                = 199
+pub const OP_NOT: u32                        = 200
+
+// Derivatives
+pub const OP_DPDX: u32                       = 207
+pub const OP_DPDY: u32                       = 208
+pub const OP_FWIDTH: u32                     = 209
+
+// Control Flow
+pub const OP_LOOP_MERGE: u32                 = 246
+pub const OP_SELECTION_MERGE: u32            = 247
+pub const OP_LABEL: u32                      = 248
+pub const OP_BRANCH: u32                     = 249
+pub const OP_BRANCH_CONDITIONAL: u32         = 250
+pub const OP_KILL: u32                       = 252
+pub const OP_RETURN: u32                     = 253
+pub const OP_RETURN_VALUE: u32               = 254
+
+// GLSL.std.450 Extended Instruction Opcodes
+pub const GLSL_ROUND: u32          = 1
+pub const GLSL_TRUNC: u32          = 3
+pub const GLSL_FABS: u32           = 4
+pub const GLSL_SABS: u32           = 5
+pub const GLSL_FSIGN: u32          = 6
+pub const GLSL_SSIGN: u32          = 7
+pub const GLSL_FLOOR: u32          = 8
+pub const GLSL_CEIL: u32           = 9
+pub const GLSL_FRACT: u32          = 10
+pub const GLSL_RADIANS: u32        = 11
+pub const GLSL_DEGREES: u32        = 12
+pub const GLSL_SIN: u32            = 13
+pub const GLSL_COS: u32            = 14
+pub const GLSL_TAN: u32            = 15
+pub const GLSL_ASIN: u32           = 16
+pub const GLSL_ACOS: u32           = 17
+pub const GLSL_ATAN: u32           = 18
+pub const GLSL_ATAN2: u32          = 25
+pub const GLSL_POW: u32            = 26
+pub const GLSL_EXP: u32            = 27
+pub const GLSL_LOG: u32            = 28
+pub const GLSL_EXP2: u32           = 29
+pub const GLSL_LOG2: u32           = 30
+pub const GLSL_SQRT: u32           = 31
+pub const GLSL_INVERSE_SQRT: u32   = 32
+pub const GLSL_FMIN: u32           = 37
+pub const GLSL_UMIN: u32           = 38
+pub const GLSL_SMIN: u32           = 39
+pub const GLSL_FMAX: u32           = 40
+pub const GLSL_UMAX: u32           = 41
+pub const GLSL_SMAX: u32           = 42
+pub const GLSL_FCLAMP: u32         = 43
+pub const GLSL_UCLAMP: u32         = 44
+pub const GLSL_SCLAMP: u32         = 45
+pub const GLSL_FMIX: u32           = 46
+pub const GLSL_STEP: u32           = 48
+pub const GLSL_SMOOTHSTEP: u32     = 49
+pub const GLSL_FMA: u32            = 50
+pub const GLSL_LENGTH: u32         = 66
+pub const GLSL_DISTANCE: u32       = 67
+pub const GLSL_CROSS: u32          = 68
+pub const GLSL_NORMALIZE: u32      = 69
+pub const GLSL_REFLECT: u32        = 71
+pub const GLSL_REFRACT: u32        = 72
+
+pub fn encode_op(opcode: u32, word_count: u32) -> u32 {
+    word_count.shl(16).bit_or(opcode.bit_and(0xFFFF))
+}

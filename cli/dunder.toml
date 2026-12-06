@@ -1,0 +1,6 @@
+name = "prisma-cli"
+version = "0.1.0"
+root = "src/main.ddr"
+
+[dependencies]
+prisma = { path = ".." }

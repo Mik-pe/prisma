@@ -1,0 +1,150 @@
+// Prisma CLI — Compile .prisma shaders to SPIR-V 1.3 (.spv), SPIR-V assembly, or Apple Metal (.metal).
+
+capability filesystem, stdio
+
+import prisma
+import sys
+
+fn usage() {
+    print("prisma — Pure-Dunder Cross-Target GPU Shader Compiler (SPIR-V 1.3 + Metal MSL)")
+    print("Usage:")
+    print("  prisma-cli --target <spv|spv-asm|msl> [--entry <name>] <input.prisma> [-o <output>]")
+    print("  prisma-cli --entries <input.prisma>")
+}
+
+fn main() -> i32 {
+    argc := sys.arg_count()
+    if argc < 2 {
+        usage()
+        return 1
+    }
+
+    mut target := "msl"
+    mut entry := ""
+    mut input_path := ""
+    mut output_path := ""
+    mut list_entries := false
+
+    mut i: i32 = 1
+    while i < argc {
+        a := sys.arg(i)
+        if a == "-h" || a == "--help" {
+            usage()
+            return 0
+        } else if a == "--entries" {
+            list_entries = true
+        } else if a == "--target" || a == "-t" {
+            if i + 1 >= argc {
+                _ := sys.eprint("error: --target requires an argument (spv, spv-asm, msl)")
+                return 2
+            }
+            i += 1
+            target = sys.arg(i)
+        } else if a == "--entry" || a == "-e" {
+            if i + 1 >= argc {
+                _ := sys.eprint("error: --entry requires a function name")
+                return 2
+            }
+            i += 1
+            entry = sys.arg(i)
+        } else if a == "-o" || a == "--output" {
+            if i + 1 >= argc {
+                _ := sys.eprint("error: -o requires an output path")
+                return 2
+            }
+            i += 1
+            output_path = sys.arg(i)
+        } else if input_path.len == 0 {
+            input_path = a
+        } else {
+            _ := sys.eprint(f"error: unexpected argument '{a}'")
+            return 2
+        }
+        i += 1
+    }
+
+    if input_path.len == 0 {
+        _ := sys.eprint("error: missing input .prisma file")
+        usage()
+        return 2
+    }
+
+    src := match sys.read_limit(input_path.clone(), 4_194_304) {
+        .Ok(s) => s,
+        .Err(e) => {
+            _ := sys.eprint(f"error: failed to read '{input_path}': {e}")
+            return 1
+        },
+    }
+
+    if list_entries {
+        m := match prisma.check(src) {
+            .Ok(mod) => mod,
+            .Err(e) => { _ := sys.eprint(f"error: {e}"); return 1 },
+        }
+        ents := prisma.entry_points(&m)
+        for ei in 0..i32(ents.len) {
+            e := &ents[ei]
+            print(f"{e.name} ({e.stage})")
+        }
+        return 0
+    }
+
+    if target == "msl" {
+        msl := match prisma.compile_msl(src) {
+            .Ok(s) => s,
+            .Err(e) => { _ := sys.eprint(f"error: {e}"); return 1 },
+        }
+        if output_path.len > 0 {
+            mut bytes: []u8 = []
+            for bi in 0..i32(msl.len) { bytes.push(msl[bi]) }
+            match sys.write_bytes(output_path.clone(), &bytes) {
+                .Ok(_) => {},
+                .Err(e) => { _ := sys.eprint(f"error: write failed: {e}"); return 1 },
+            }
+            print(f"wrote {bytes.len} bytes -> {output_path}")
+        } else {
+            print(msl)
+        }
+        return 0
+    }
+
+    if target == "spv" || target == "spv-asm" {
+        words := match prisma.compile_spirv(src, entry.clone()) {
+            .Ok(w) => w,
+            .Err(e) => { _ := sys.eprint(f"error: {e}"); return 1 },
+        }
+        if target == "spv-asm" {
+            asm := match prisma.disassemble_spirv(&words) {
+                .Ok(s) => s,
+                .Err(e) => { _ := sys.eprint(f"error: {e}"); return 1 },
+            }
+            if output_path.len > 0 {
+                mut bytes: []u8 = []
+                for bi in 0..i32(asm.len) { bytes.push(asm[bi]) }
+                match sys.write_bytes(output_path.clone(), &bytes) {
+                    .Ok(_) => {},
+                    .Err(e) => { _ := sys.eprint(f"error: write failed: {e}"); return 1 },
+                }
+                print(f"wrote {bytes.len} bytes -> {output_path}")
+            } else {
+                print(asm)
+            }
+            return 0
+        }
+        bytes := prisma.words_to_bytes(&words)
+        if output_path.len == 0 {
+            _ := sys.eprint("error: --target spv requires -o <output.spv>")
+            return 2
+        }
+        match sys.write_bytes(output_path.clone(), &bytes) {
+            .Ok(_) => {},
+            .Err(e) => { _ := sys.eprint(f"error: write failed: {e}"); return 1 },
+        }
+        print(f"wrote {bytes.len} bytes ({words.len} SPIR-V words) -> {output_path}")
+        return 0
+    }
+
+    _ := sys.eprint(f"error: unknown target '{target}' (expected spv, spv-asm, or msl)")
+    2
+}

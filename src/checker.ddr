@@ -1,0 +1,2967 @@
+// Semantic Typechecker & IR Lowerer for the Prisma Shading Language (.prisma).
+// Lowers an arena-based AST (ast.Program) into a fully typed IR (ir.Module)
+// with exact std430 struct layouts, constant inlining, scalar splatting,
+// compound-assignment desugaring, and for-loop desugaring.
+
+import .token as tok
+import .ast as ast
+import .ir as ir
+
+struct ScopeEntry {
+    name: string,
+    local_id: ir.LocalId,
+}
+
+struct ConstVal {
+    ty: ir.TypeId,
+    int_val: i64,
+    float_val: f64,
+    bool_val: bool,
+}
+
+struct Checker {
+    m: ir.Module,
+    cur_func: ir.FuncId,
+    cur_ret_ty: ir.TypeId,
+    loop_depth: i32,
+    scope_entries: []ScopeEntry,
+    scope_marks: []i32,
+}
+
+fn copy_span(s: &tok.Span) -> tok.Span {
+    tok.Span {
+        start: s.start,
+        end: s.end,
+        line: s.line,
+        col: s.col,
+    }
+}
+
+fn copy_io(io: &ast.IoAttr) -> ast.IoAttr {
+    ast.IoAttr {
+        has_location: io.has_location,
+        location: io.location,
+        builtin: io.builtin,
+        flat: io.flat,
+    }
+}
+
+fn bit_and_i64(a: i64, b: i64) -> i64 {
+    mut ua := u32(a)
+    mut ub := u32(b)
+    mut res: u32 = 0
+    mut bit: u32 = 1
+    for _ in 0..32 {
+        if (ua % 2) == 1 && (ub % 2) == 1 {
+            res += bit
+        }
+        ua /= 2
+        ub /= 2
+        bit *= 2
+    }
+    i64(res)
+}
+
+fn bit_or_i64(a: i64, b: i64) -> i64 {
+    mut ua := u32(a)
+    mut ub := u32(b)
+    mut res: u32 = 0
+    mut bit: u32 = 1
+    for _ in 0..32 {
+        if (ua % 2) == 1 || (ub % 2) == 1 {
+            res += bit
+        }
+        ua /= 2
+        ub /= 2
+        bit *= 2
+    }
+    i64(res)
+}
+
+fn bit_xor_i64(a: i64, b: i64) -> i64 {
+    mut ua := u32(a)
+    mut ub := u32(b)
+    mut res: u32 = 0
+    mut bit: u32 = 1
+    for _ in 0..32 {
+        if (ua % 2) != (ub % 2) {
+            res += bit
+        }
+        ua /= 2
+        ub /= 2
+        bit *= 2
+    }
+    i64(res)
+}
+
+fn bit_shl_i64(a: i64, s: i64) -> i64 {
+    mut ua := u32(a)
+    mut sh := i32(s)
+    if sh < 0 { sh = 0 }
+    if sh > 31 { sh = 31 }
+    for _ in 0..sh {
+        ua *= 2
+    }
+    i64(ua)
+}
+
+fn bit_shr_i64(a: i64, s: i64) -> i64 {
+    mut ua := u32(a)
+    mut sh := i32(s)
+    if sh < 0 { sh = 0 }
+    if sh > 31 { sh = 31 }
+    for _ in 0..sh {
+        ua /= 2
+    }
+    i64(ua)
+}
+
+fn err_at(span: &tok.Span, msg: string) -> string {
+    f"line {span.line}, col {span.col}: {msg}"
+}
+
+pub fn check(prog: &ast.Program) -> Result<ir.Module, string> {
+    mut c := Checker {
+        m: ir.Module::new(),
+        cur_func: ir.INVALID_ID,
+        cur_ret_ty: ir.TY_VOID,
+        loop_depth: 0,
+        scope_entries: [],
+        scope_marks: [],
+    }
+
+    // 1. Resolve structs & compute std430 layout in declaration order.
+    c.check_structs(prog)?
+
+    // 2. Evaluate constants.
+    c.check_consts(prog)?
+
+    // 3. Resolve & validate global variables.
+    c.check_globals(prog)?
+
+    // 4. Pass 1: register all function signatures.
+    c.register_funcs(prog)?
+
+    // 5. Pass 2: lower all function bodies.
+    c.lower_funcs(prog)?
+
+    res := move c.m
+    .Ok(res)
+}
+
+impl Checker {
+    // -------------------------------------------------------------------------
+    // Type helpers
+    // -------------------------------------------------------------------------
+
+    fn is_numeric_scalar(&self, ty: ir.TypeId) -> bool {
+        ty == ir.TY_I32 || ty == ir.TY_U32 || ty == ir.TY_F32
+    }
+
+    fn is_signed_int_or_ivec(&self, ty: ir.TypeId) -> bool {
+        ty == ir.TY_I32 || ty == ir.TY_IVEC2 || ty == ir.TY_IVEC3 || ty == ir.TY_IVEC4
+    }
+
+    fn is_uint_or_uvec(&self, ty: ir.TypeId) -> bool {
+        ty == ir.TY_U32 || ty == ir.TY_UVEC2 || ty == ir.TY_UVEC3 || ty == ir.TY_UVEC4
+    }
+
+    fn is_int_or_intvec(&self, ty: ir.TypeId) -> bool {
+        self.is_signed_int_or_ivec(ty) || self.is_uint_or_uvec(ty)
+    }
+
+    fn is_numeric_or_numvec(&self, ty: ir.TypeId) -> bool {
+        self.m.is_float_or_fvec(ty) || self.is_int_or_intvec(ty)
+    }
+
+    fn is_opaque(&self, ty: ir.TypeId) -> bool {
+        if ty < 0 || ty >= i32(self.m.types.len) { return true }
+        match self.m.types[ty].kind {
+            .Void | .Texture2D | .Sampler | .StorageTex2D => true,
+            _ => false,
+        }
+    }
+
+    fn find_struct(&self, name: &string) -> ir.StructId {
+        for i in 0..i32(self.m.structs.len) {
+            if self.m.structs[i].name == name {
+                return i
+            }
+        }
+        ir.INVALID_ID
+    }
+
+    fn find_const(&self, name: &string) -> i32 {
+        for i in 0..i32(self.m.consts.len) {
+            if self.m.consts[i].name == name {
+                return i
+            }
+        }
+        ir.INVALID_ID
+    }
+
+    fn find_global(&self, name: &string) -> ir.GlobalId {
+        for i in 0..i32(self.m.globals.len) {
+            if self.m.globals[i].name == name {
+                return i
+            }
+        }
+        ir.INVALID_ID
+    }
+
+    fn find_func(&self, name: &string) -> ir.FuncId {
+        for i in 0..i32(self.m.funcs.len) {
+            if self.m.funcs[i].name == name {
+                return i
+            }
+        }
+        ir.INVALID_ID
+    }
+
+    fn resolve_type(&mut self, prog: &ast.Program, te_id: ast.TypeExprId) -> Result<ir.TypeId, string> {
+        if te_id < 0 || te_id >= i32(prog.type_exprs.len) {
+            return .Err("invalid type expression id")
+        }
+        te := &prog.type_exprs[te_id]
+        match te.kind {
+            .Named => {
+                if te.name == "void" { return .Ok(ir.TY_VOID) }
+                if te.name == "bool" { return .Ok(ir.TY_BOOL) }
+                if te.name == "i32" { return .Ok(ir.TY_I32) }
+                if te.name == "u32" { return .Ok(ir.TY_U32) }
+                if te.name == "f32" { return .Ok(ir.TY_F32) }
+                if te.name == "vec2" { return .Ok(ir.TY_VEC2) }
+                if te.name == "vec3" { return .Ok(ir.TY_VEC3) }
+                if te.name == "vec4" { return .Ok(ir.TY_VEC4) }
+                if te.name == "ivec2" { return .Ok(ir.TY_IVEC2) }
+                if te.name == "ivec3" { return .Ok(ir.TY_IVEC3) }
+                if te.name == "ivec4" { return .Ok(ir.TY_IVEC4) }
+                if te.name == "uvec2" { return .Ok(ir.TY_UVEC2) }
+                if te.name == "uvec3" { return .Ok(ir.TY_UVEC3) }
+                if te.name == "uvec4" { return .Ok(ir.TY_UVEC4) }
+                if te.name == "mat2" { return .Ok(ir.TY_MAT2) }
+                if te.name == "mat3" { return .Ok(ir.TY_MAT3) }
+                if te.name == "mat4" { return .Ok(ir.TY_MAT4) }
+                if te.name == "texture2d" || te.name == "texture_2d" { return .Ok(ir.TY_TEXTURE2D) }
+                if te.name == "sampler" { return .Ok(ir.TY_SAMPLER) }
+                if te.name == "storage_tex2d" || te.name == "storage_texture_2d" { return .Ok(ir.TY_STORAGE_TEX) }
+
+                sid := self.find_struct(&te.name)
+                if sid != ir.INVALID_ID {
+                    return .Ok(self.m.structs[sid].type_id)
+                }
+                .Err(err_at(&te.span, f"unknown type '{te.name}'"))
+            },
+            .FixedArray => {
+                if te.array_len <= 0 {
+                    return .Err(err_at(&te.span, f"fixed array length must be positive, got {te.array_len}"))
+                }
+                elem_ty := self.resolve_type(prog, te.elem)?
+                if self.is_opaque(elem_ty) || self.m.types[elem_ty].kind == .RuntimeArray {
+                    return .Err(err_at(&te.span, f"invalid fixed array element type '{self.m.type_name(elem_ty)}'"))
+                }
+                tid := self.m.intern_fixed_array(elem_ty, te.array_len)
+                .Ok(tid)
+            },
+            .RuntimeArray => {
+                elem_ty := self.resolve_type(prog, te.elem)?
+                if self.is_opaque(elem_ty) || self.m.types[elem_ty].kind == .RuntimeArray {
+                    return .Err(err_at(&te.span, f"invalid runtime array element type '{self.m.type_name(elem_ty)}'"))
+                }
+                tid := self.m.intern_runtime_array(elem_ty)
+                .Ok(tid)
+            },
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. Structs & std430 layout
+    // -------------------------------------------------------------------------
+
+    fn check_structs(&mut self, prog: &ast.Program) -> Result<bool, string> {
+        for si in 0..i32(prog.structs.len) {
+            s := &prog.structs[si]
+            if self.find_struct(&s.name) != ir.INVALID_ID {
+                return .Err(err_at(&s.span, f"duplicate struct '{s.name}'"))
+            }
+
+            mut fields: []ir.IrStructField = []
+            mut cur_off: i32 = 0
+            mut max_align: i32 = 1
+
+            field_count := i32(s.fields.len)
+            for fi in 0..field_count {
+                f := &s.fields[fi]
+                // Check duplicate field name within this struct
+                for prev in 0..i32(fields.len) {
+                    if fields[prev].name == f.name {
+                        return .Err(err_at(&f.span, f"duplicate field '{f.name}' in struct '{s.name}'"))
+                    }
+                }
+
+                fty := self.resolve_type(prog, f.type_expr)?
+                if self.is_opaque(fty) {
+                    return .Err(err_at(&f.span, f"struct field '{f.name}' cannot have opaque/void type '{self.m.type_name(fty)}'"))
+                }
+                if self.m.types[fty].kind == .RuntimeArray && fi != field_count - 1 {
+                    return .Err(err_at(&f.span, f"runtime array field '{f.name}' must be the last field of struct '{s.name}'"))
+                }
+
+                field_align := self.m.types[fty].align_bytes
+                field_size := self.m.types[fty].size_bytes
+                off := ir.round_up(cur_off, field_align)
+                cur_off = off + field_size
+                if field_align > max_align {
+                    max_align = field_align
+                }
+
+                fields.push(ir.IrStructField {
+                    name: f.name.clone(),
+                    ty: fty,
+                    offset: off,
+                    io: copy_io(&f.io),
+                })
+            }
+
+            size_bytes := ir.round_up(cur_off, max_align)
+            struct_id := i32(self.m.structs.len)
+            type_id := i32(self.m.types.len)
+
+            self.m.structs.push(ir.IrStruct {
+                name: s.name.clone(),
+                fields: move fields,
+                size_bytes: size_bytes,
+                align_bytes: max_align,
+                type_id: type_id,
+            })
+
+            self.m.types.push(ir.TypeInfo {
+                kind: .Struct,
+                elem_ty: ir.INVALID_ID,
+                count: 0,
+                struct_id: struct_id,
+                size_bytes: size_bytes,
+                align_bytes: max_align,
+                stride_bytes: 0,
+            })
+        }
+        .Ok(true)
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Constants
+    // -------------------------------------------------------------------------
+
+    fn eval_const(&self, prog: &ast.Program, eid: ast.ExprId) -> Result<ConstVal, string> {
+        if eid < 0 || eid >= i32(prog.exprs.len) {
+            return .Err("invalid constant expression id")
+        }
+        e := &prog.exprs[eid]
+        match e.kind {
+            .IntLit => {
+                ty := if e.is_unsigned { ir.TY_U32 } else { ir.TY_I32 }
+                v := ConstVal { ty: ty, int_val: e.int_val, float_val: 0.0, bool_val: false }
+                .Ok(v)
+            },
+            .FloatLit => {
+                v := ConstVal { ty: ir.TY_F32, int_val: 0, float_val: e.float_val, bool_val: false }
+                .Ok(v)
+            },
+            .BoolLit => {
+                v := ConstVal { ty: ir.TY_BOOL, int_val: 0, float_val: 0.0, bool_val: e.bool_val }
+                .Ok(v)
+            },
+            .Ident => {
+                cid := self.find_const(&e.name)
+                if cid == ir.INVALID_ID {
+                    return .Err(err_at(&e.span, f"unknown constant '{e.name}' in constant expression"))
+                }
+                c := &self.m.consts[cid]
+                v := ConstVal { ty: c.ty, int_val: c.int_val, float_val: c.float_val, bool_val: c.bool_val }
+                .Ok(v)
+            },
+            .Unary => {
+                a := self.eval_const(prog, e.lhs)?
+                match e.unary_op {
+                    .Neg => {
+                        if a.ty == ir.TY_I32 {
+                            v := ConstVal { ty: ir.TY_I32, int_val: -a.int_val, float_val: 0.0, bool_val: false }
+                            return .Ok(v)
+                        }
+                        if a.ty == ir.TY_F32 {
+                            v := ConstVal { ty: ir.TY_F32, int_val: 0, float_val: -a.float_val, bool_val: false }
+                            return .Ok(v)
+                        }
+                        .Err(err_at(&e.span, f"cannot negate constant of type '{self.m.type_name(a.ty)}'"))
+                    },
+                    .Not => {
+                        if a.ty == ir.TY_BOOL {
+                            v := ConstVal { ty: ir.TY_BOOL, int_val: 0, float_val: 0.0, bool_val: !a.bool_val }
+                            return .Ok(v)
+                        }
+                        .Err(err_at(&e.span, f"cannot apply '!' to constant of type '{self.m.type_name(a.ty)}'"))
+                    },
+                    .BitNot => {
+                        if a.ty == ir.TY_I32 {
+                            v := ConstVal { ty: ir.TY_I32, int_val: -1 - a.int_val, float_val: 0.0, bool_val: false }
+                            return .Ok(v)
+                        }
+                        if a.ty == ir.TY_U32 {
+                            inv := i64(u32(0xFFFFFFFF) - u32(a.int_val))
+                            v := ConstVal { ty: ir.TY_U32, int_val: inv, float_val: 0.0, bool_val: false }
+                            return .Ok(v)
+                        }
+                        .Err(err_at(&e.span, f"cannot apply '~' to constant of type '{self.m.type_name(a.ty)}'"))
+                    },
+                }
+            },
+            .Binary => {
+                mut a := self.eval_const(prog, e.lhs)?
+                mut b := self.eval_const(prog, e.rhs)?
+                if a.ty == ir.TY_U32 && b.ty == ir.TY_I32 && b.int_val >= 0 {
+                    b.ty = ir.TY_U32
+                } else if b.ty == ir.TY_U32 && a.ty == ir.TY_I32 && a.int_val >= 0 {
+                    a.ty = ir.TY_U32
+                }
+                if a.ty != b.ty {
+                    return .Err(err_at(&e.span, f"constant binary op type mismatch: '{self.m.type_name(a.ty)}' vs '{self.m.type_name(b.ty)}'"))
+                }
+                match e.bin_op {
+                    .Add => {
+                        if a.ty == ir.TY_F32 {
+                            v := ConstVal { ty: ir.TY_F32, int_val: 0, float_val: a.float_val + b.float_val, bool_val: false }
+                            return .Ok(v)
+                        }
+                        if a.ty == ir.TY_I32 || a.ty == ir.TY_U32 {
+                            v := ConstVal { ty: a.ty, int_val: a.int_val + b.int_val, float_val: 0.0, bool_val: false }
+                            return .Ok(v)
+                        }
+                        .Err(err_at(&e.span, "invalid constant '+' operand type"))
+                    },
+                    .Sub => {
+                        if a.ty == ir.TY_F32 {
+                            v := ConstVal { ty: ir.TY_F32, int_val: 0, float_val: a.float_val - b.float_val, bool_val: false }
+                            return .Ok(v)
+                        }
+                        if a.ty == ir.TY_I32 || a.ty == ir.TY_U32 {
+                            v := ConstVal { ty: a.ty, int_val: a.int_val - b.int_val, float_val: 0.0, bool_val: false }
+                            return .Ok(v)
+                        }
+                        .Err(err_at(&e.span, "invalid constant '-' operand type"))
+                    },
+                    .Mul => {
+                        if a.ty == ir.TY_F32 {
+                            v := ConstVal { ty: ir.TY_F32, int_val: 0, float_val: a.float_val * b.float_val, bool_val: false }
+                            return .Ok(v)
+                        }
+                        if a.ty == ir.TY_I32 || a.ty == ir.TY_U32 {
+                            v := ConstVal { ty: a.ty, int_val: a.int_val * b.int_val, float_val: 0.0, bool_val: false }
+                            return .Ok(v)
+                        }
+                        .Err(err_at(&e.span, "invalid constant '*' operand type"))
+                    },
+                    .Div => {
+                        if a.ty == ir.TY_F32 {
+                            if b.float_val == 0.0 {
+                                return .Err(err_at(&e.span, "constant division by zero"))
+                            }
+                            v := ConstVal { ty: ir.TY_F32, int_val: 0, float_val: a.float_val / b.float_val, bool_val: false }
+                            return .Ok(v)
+                        }
+                        if a.ty == ir.TY_I32 || a.ty == ir.TY_U32 {
+                            if b.int_val == 0 {
+                                return .Err(err_at(&e.span, "constant integer division by zero"))
+                            }
+                            v := ConstVal { ty: a.ty, int_val: a.int_val / b.int_val, float_val: 0.0, bool_val: false }
+                            return .Ok(v)
+                        }
+                        .Err(err_at(&e.span, "invalid constant '/' operand type"))
+                    },
+                    .Mod => {
+                        if a.ty == ir.TY_I32 || a.ty == ir.TY_U32 {
+                            if b.int_val == 0 {
+                                return .Err(err_at(&e.span, "constant modulo by zero"))
+                            }
+                            v := ConstVal { ty: a.ty, int_val: a.int_val % b.int_val, float_val: 0.0, bool_val: false }
+                            return .Ok(v)
+                        }
+                        .Err(err_at(&e.span, "invalid constant '%' operand type"))
+                    },
+                    .Eq => {
+                        eq := if a.ty == ir.TY_BOOL { a.bool_val == b.bool_val }
+                              else if a.ty == ir.TY_F32 { a.float_val == b.float_val }
+                              else { a.int_val == b.int_val }
+                        v := ConstVal { ty: ir.TY_BOOL, int_val: 0, float_val: 0.0, bool_val: eq }
+                        .Ok(v)
+                    },
+                    .NotEq => {
+                        neq := if a.ty == ir.TY_BOOL { a.bool_val != b.bool_val }
+                               else if a.ty == ir.TY_F32 { a.float_val != b.float_val }
+                               else { a.int_val != b.int_val }
+                        v := ConstVal { ty: ir.TY_BOOL, int_val: 0, float_val: 0.0, bool_val: neq }
+                        .Ok(v)
+                    },
+                    .Lt => {
+                        if a.ty == ir.TY_BOOL { return .Err(err_at(&e.span, "cannot order bool constants")) }
+                        lt := if a.ty == ir.TY_F32 { a.float_val < b.float_val } else { a.int_val < b.int_val }
+                        v := ConstVal { ty: ir.TY_BOOL, int_val: 0, float_val: 0.0, bool_val: lt }
+                        .Ok(v)
+                    },
+                    .LtEq => {
+                        if a.ty == ir.TY_BOOL { return .Err(err_at(&e.span, "cannot order bool constants")) }
+                        le := if a.ty == ir.TY_F32 { a.float_val <= b.float_val } else { a.int_val <= b.int_val }
+                        v := ConstVal { ty: ir.TY_BOOL, int_val: 0, float_val: 0.0, bool_val: le }
+                        .Ok(v)
+                    },
+                    .Gt => {
+                        if a.ty == ir.TY_BOOL { return .Err(err_at(&e.span, "cannot order bool constants")) }
+                        gt := if a.ty == ir.TY_F32 { a.float_val > b.float_val } else { a.int_val > b.int_val }
+                        v := ConstVal { ty: ir.TY_BOOL, int_val: 0, float_val: 0.0, bool_val: gt }
+                        .Ok(v)
+                    },
+                    .GtEq => {
+                        if a.ty == ir.TY_BOOL { return .Err(err_at(&e.span, "cannot order bool constants")) }
+                        ge := if a.ty == ir.TY_F32 { a.float_val >= b.float_val } else { a.int_val >= b.int_val }
+                        v := ConstVal { ty: ir.TY_BOOL, int_val: 0, float_val: 0.0, bool_val: ge }
+                        .Ok(v)
+                    },
+                    .LogAnd => {
+                        if a.ty != ir.TY_BOOL { return .Err(err_at(&e.span, "'&&' requires bool constants")) }
+                        v := ConstVal { ty: ir.TY_BOOL, int_val: 0, float_val: 0.0, bool_val: a.bool_val && b.bool_val }
+                        .Ok(v)
+                    },
+                    .LogOr => {
+                        if a.ty != ir.TY_BOOL { return .Err(err_at(&e.span, "'||' requires bool constants")) }
+                        v := ConstVal { ty: ir.TY_BOOL, int_val: 0, float_val: 0.0, bool_val: a.bool_val || b.bool_val }
+                        .Ok(v)
+                    },
+                    .BitAnd => {
+                        if a.ty != ir.TY_I32 && a.ty != ir.TY_U32 { return .Err(err_at(&e.span, "'&' requires integer constants")) }
+                        raw := bit_and_i64(a.int_val, b.int_val)
+                        iv := if a.ty == ir.TY_I32 { i64(i32(u32(raw))) } else { raw }
+                        v := ConstVal { ty: a.ty, int_val: iv, float_val: 0.0, bool_val: false }
+                        .Ok(v)
+                    },
+                    .BitOr => {
+                        if a.ty != ir.TY_I32 && a.ty != ir.TY_U32 { return .Err(err_at(&e.span, "'|' requires integer constants")) }
+                        raw := bit_or_i64(a.int_val, b.int_val)
+                        iv := if a.ty == ir.TY_I32 { i64(i32(u32(raw))) } else { raw }
+                        v := ConstVal { ty: a.ty, int_val: iv, float_val: 0.0, bool_val: false }
+                        .Ok(v)
+                    },
+                    .BitXor => {
+                        if a.ty != ir.TY_I32 && a.ty != ir.TY_U32 { return .Err(err_at(&e.span, "'^' requires integer constants")) }
+                        raw := bit_xor_i64(a.int_val, b.int_val)
+                        xv := if a.ty == ir.TY_I32 { i64(i32(u32(raw))) } else { raw }
+                        v := ConstVal { ty: a.ty, int_val: xv, float_val: 0.0, bool_val: false }
+                        .Ok(v)
+                    },
+                    .Shl => {
+                        if a.ty != ir.TY_I32 && a.ty != ir.TY_U32 { return .Err(err_at(&e.span, "'<<' requires integer constants")) }
+                        raw := bit_shl_i64(a.int_val, b.int_val)
+                        iv := if a.ty == ir.TY_I32 { i64(i32(u32(raw))) } else { raw }
+                        v := ConstVal { ty: a.ty, int_val: iv, float_val: 0.0, bool_val: false }
+                        .Ok(v)
+                    },
+                    .Shr => {
+                        if a.ty != ir.TY_I32 && a.ty != ir.TY_U32 { return .Err(err_at(&e.span, "'>>' requires integer constants")) }
+                        raw := bit_shr_i64(a.int_val, b.int_val)
+                        iv := if a.ty == ir.TY_I32 { i64(i32(u32(raw))) } else { raw }
+                        v := ConstVal { ty: a.ty, int_val: iv, float_val: 0.0, bool_val: false }
+                        .Ok(v)
+                    },
+                }
+            },
+            .Call => {
+                if i32(e.args.len) == 1 {
+                    a := self.eval_const(prog, e.args[0])?
+                    if e.name == "f32" {
+                        fv := if a.ty == ir.TY_F32 { a.float_val }
+                              else if a.ty == ir.TY_BOOL { if a.bool_val { 1.0 } else { 0.0 } }
+                              else { f64(a.int_val) }
+                        v := ConstVal { ty: ir.TY_F32, int_val: 0, float_val: fv, bool_val: false }
+                        return .Ok(v)
+                    }
+                    if e.name == "i32" {
+                        iv := if a.ty == ir.TY_F32 { i64(a.float_val) }
+                              else if a.ty == ir.TY_BOOL { if a.bool_val { 1 } else { 0 } }
+                              else { a.int_val }
+                        v := ConstVal { ty: ir.TY_I32, int_val: iv, float_val: 0.0, bool_val: false }
+                        return .Ok(v)
+                    }
+                    if e.name == "u32" {
+                        uv := if a.ty == ir.TY_F32 { i64(a.float_val) }
+                              else if a.ty == ir.TY_BOOL { if a.bool_val { 1 } else { 0 } }
+                              else { a.int_val }
+                        v := ConstVal { ty: ir.TY_U32, int_val: uv, float_val: 0.0, bool_val: false }
+                        return .Ok(v)
+                    }
+                    if e.name == "bool" {
+                        bv := if a.ty == ir.TY_F32 { a.float_val != 0.0 }
+                              else if a.ty == ir.TY_BOOL { a.bool_val }
+                              else { a.int_val != 0 }
+                        v := ConstVal { ty: ir.TY_BOOL, int_val: 0, float_val: 0.0, bool_val: bv }
+                        return .Ok(v)
+                    }
+                }
+                .Err(err_at(&e.span, f"unsupported call '{e.name}' in constant expression"))
+            },
+            .Ternary => {
+                cond := self.eval_const(prog, e.lhs)?
+                if cond.ty != ir.TY_BOOL {
+                    return .Err(err_at(&e.span, "ternary condition in constant expression must be bool"))
+                }
+                tval := self.eval_const(prog, e.rhs)?
+                fval := self.eval_const(prog, e.extra)?
+                if tval.ty != fval.ty {
+                    return .Err(err_at(&e.span, "ternary branches in constant expression have mismatched types"))
+                }
+                if cond.bool_val { .Ok(tval) } else { .Ok(fval) }
+            },
+            _ => .Err(err_at(&e.span, "expression is not a compile-time constant")),
+        }
+    }
+
+    fn check_consts(&mut self, prog: &ast.Program) -> Result<bool, string> {
+        for ci in 0..i32(prog.consts.len) {
+            cd := &prog.consts[ci]
+            if self.find_const(&cd.name) != ir.INVALID_ID {
+                return .Err(err_at(&cd.span, f"duplicate constant '{cd.name}'"))
+            }
+            mut val := self.eval_const(prog, cd.value)?
+            if cd.type_expr != ast.INVALID_ID {
+                decl_ty := self.resolve_type(prog, cd.type_expr)?
+                if !self.m.is_scalar(decl_ty) {
+                    return .Err(err_at(&cd.span, f"constant '{cd.name}' must have a scalar type, got '{self.m.type_name(decl_ty)}'"))
+                }
+                if val.ty == ir.TY_I32 && decl_ty == ir.TY_U32 && val.int_val >= 0 {
+                    val.ty = ir.TY_U32
+                }
+                if val.ty != decl_ty {
+                    return .Err(err_at(&cd.span, f"constant '{cd.name}' declared as '{self.m.type_name(decl_ty)}' but initialized with '{self.m.type_name(val.ty)}'"))
+                }
+            }
+            self.m.consts.push(ir.IrConst {
+                name: cd.name.clone(),
+                ty: val.ty,
+                int_val: val.int_val,
+                float_val: val.float_val,
+                bool_val: val.bool_val,
+            })
+        }
+        .Ok(true)
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Globals
+    // -------------------------------------------------------------------------
+
+    fn check_globals(&mut self, prog: &ast.Program) -> Result<bool, string> {
+        for gi in 0..i32(prog.globals.len) {
+            g := &prog.globals[gi]
+            if self.find_global(&g.name) != ir.INVALID_ID {
+                return .Err(err_at(&g.span, f"duplicate global variable '{g.name}'"))
+            }
+            if self.find_const(&g.name) != ir.INVALID_ID {
+                return .Err(err_at(&g.span, f"global variable '{g.name}' conflicts with constant of same name"))
+            }
+
+            gty := self.resolve_type(prog, g.type_expr)?
+            is_rta := self.m.types[gty].kind == .RuntimeArray
+
+            match g.storage {
+                .Texture => {
+                    if gty != ir.TY_TEXTURE2D {
+                        return .Err(err_at(&g.span, f"texture global '{g.name}' must have type 'texture2d', got '{self.m.type_name(gty)}'"))
+                    }
+                },
+                .Sampler => {
+                    if gty != ir.TY_SAMPLER {
+                        return .Err(err_at(&g.span, f"sampler global '{g.name}' must have type 'sampler', got '{self.m.type_name(gty)}'"))
+                    }
+                },
+                .StorageTexRead | .StorageTexWrite | .StorageTexReadWrite => {
+                    if gty != ir.TY_STORAGE_TEX {
+                        return .Err(err_at(&g.span, f"storage texture global '{g.name}' must have type 'storage_tex2d', got '{self.m.type_name(gty)}'"))
+                    }
+                },
+                .Push | .Uniform => {
+                    if self.is_opaque(gty) || is_rta {
+                        return .Err(err_at(&g.span, f"push/uniform global '{g.name}' cannot have type '{self.m.type_name(gty)}'"))
+                    }
+                },
+                .StorageRead | .StorageReadWrite => {
+                    if self.is_opaque(gty) {
+                        return .Err(err_at(&g.span, f"storage buffer global '{g.name}' cannot have opaque/void type '{self.m.type_name(gty)}'"))
+                    }
+                },
+            }
+
+            self.m.globals.push(ir.IrGlobal {
+                name: g.name.clone(),
+                storage: g.storage,
+                set: g.set,
+                binding: g.binding,
+                ty: gty,
+                is_runtime_array_buffer: is_rta,
+            })
+        }
+        .Ok(true)
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Functions (Pass 1: signatures, Pass 2: bodies)
+    // -------------------------------------------------------------------------
+
+    fn register_funcs(&mut self, prog: &ast.Program) -> Result<bool, string> {
+        for fi in 0..i32(prog.funcs.len) {
+            f := &prog.funcs[fi]
+            if self.find_func(&f.name) != ir.INVALID_ID {
+                return .Err(err_at(&f.span, f"duplicate function '{f.name}'"))
+            }
+
+            ret_ty := if f.ret_type == ast.INVALID_ID {
+                ir.TY_VOID
+            } else {
+                self.resolve_type(prog, f.ret_type)?
+            }
+
+            mut locals: []ir.IrLocal = []
+            for pi in 0..i32(f.params.len) {
+                p := &f.params[pi]
+                for prev in 0..i32(locals.len) {
+                    if locals[prev].name == p.name {
+                        return .Err(err_at(&p.span, f"duplicate parameter '{p.name}' in function '{f.name}'"))
+                    }
+                }
+                pty := self.resolve_type(prog, p.type_expr)?
+                if pty == ir.TY_VOID {
+                    return .Err(err_at(&p.span, f"parameter '{p.name}' cannot have type 'void'"))
+                }
+                locals.push(ir.IrLocal {
+                    name: p.name.clone(),
+                    ty: pty,
+                    is_param: true,
+                    is_mut: false,
+                    io: copy_io(&p.io),
+                })
+            }
+
+            self.m.funcs.push(ir.IrFunc {
+                name: f.name.clone(),
+                is_entry: f.is_entry,
+                stage: f.stage,
+                workgroup_x: f.workgroup_x,
+                workgroup_y: f.workgroup_y,
+                workgroup_z: f.workgroup_z,
+                param_count: i32(f.params.len),
+                locals: move locals,
+                ret_ty: ret_ty,
+                ret_io: copy_io(&f.ret_io),
+                body: ir.INVALID_ID,
+            })
+        }
+        .Ok(true)
+    }
+
+    fn lower_funcs(&mut self, prog: &ast.Program) -> Result<bool, string> {
+        for fi in 0..i32(prog.funcs.len) {
+            self.cur_func = fi
+            self.cur_ret_ty = self.m.funcs[fi].ret_ty
+            self.loop_depth = 0
+            self.scope_entries = []
+            self.scope_marks = []
+
+            self.push_scope()
+            pcount := self.m.funcs[fi].param_count
+            for pi in 0..pcount {
+                pname := self.m.funcs[fi].locals[pi].name.clone()
+                self.scope_entries.push(ScopeEntry {
+                    name: pname,
+                    local_id: pi,
+                })
+            }
+
+            body_ast := prog.funcs[fi].body
+            body_ir := self.lower_stmt(prog, body_ast)?
+            self.m.funcs[fi].body = body_ir
+            self.pop_scope()
+        }
+        self.cur_func = ir.INVALID_ID
+        .Ok(true)
+    }
+
+    // -------------------------------------------------------------------------
+    // Lexical Scope Management
+    // -------------------------------------------------------------------------
+
+    fn push_scope(&mut self) {
+        self.scope_marks.push(i32(self.scope_entries.len))
+    }
+
+    fn pop_scope(&mut self) {
+        if self.scope_marks.len == 0 { return }
+        mark := self.scope_marks[i32(self.scope_marks.len) - 1]
+        self.scope_marks.pop()
+        while i32(self.scope_entries.len) > mark {
+            self.scope_entries.pop()
+        }
+    }
+
+    fn lookup_local(&self, name: &string) -> ir.LocalId {
+        mut i := i32(self.scope_entries.len) - 1
+        while i >= 0 {
+            if self.scope_entries[i].name == name {
+                return self.scope_entries[i].local_id
+            }
+            i -= 1
+        }
+        ir.INVALID_ID
+    }
+
+    fn declared_in_current_scope(&self, name: &string) -> bool {
+        if self.scope_marks.len == 0 { return false }
+        mark := self.scope_marks[i32(self.scope_marks.len) - 1]
+        mut i := i32(self.scope_entries.len) - 1
+        while i >= mark {
+            if self.scope_entries[i].name == name {
+                return true
+            }
+            i -= 1
+        }
+        false
+    }
+
+    // -------------------------------------------------------------------------
+    // Expression Coercion, Splatting, and Cloning Helpers
+    // -------------------------------------------------------------------------
+
+    fn try_coerce_int_to_u32(&mut self, eid: ir.IrExprId, target_ty: ir.TypeId) -> ir.IrExprId {
+        if target_ty != ir.TY_U32 { return eid }
+        if self.m.exprs[eid].ty == ir.TY_I32 &&
+           self.m.exprs[eid].kind == .IntLit &&
+           self.m.exprs[eid].int_val >= 0 {
+            self.m.exprs[eid].ty = ir.TY_U32
+        }
+        eid
+    }
+
+    fn try_coerce_lit_to_f32(&mut self, eid: ir.IrExprId) -> ir.IrExprId {
+        if self.m.exprs[eid].ty == ir.TY_F32 { return eid }
+        if self.m.exprs[eid].kind == .IntLit {
+            fv := f64(self.m.exprs[eid].int_val)
+            self.m.exprs[eid].kind = .FloatLit
+            self.m.exprs[eid].ty = ir.TY_F32
+            self.m.exprs[eid].float_val = fv
+            self.m.exprs[eid].int_val = 0
+            return eid
+        }
+        if self.m.exprs[eid].kind == .Unary && self.m.exprs[eid].unary_op == .Neg {
+            inner := self.m.exprs[eid].lhs
+            if inner != ir.INVALID_ID && self.m.exprs[inner].kind == .IntLit {
+                fv := -f64(self.m.exprs[inner].int_val)
+                self.m.exprs[eid].kind = .FloatLit
+                self.m.exprs[eid].ty = ir.TY_F32
+                self.m.exprs[eid].float_val = fv
+                self.m.exprs[eid].lhs = ir.INVALID_ID
+                return eid
+            }
+        }
+        eid
+    }
+
+    fn splat_scalar_to_vec(&mut self, scalar_eid: ir.IrExprId, vec_ty: ir.TypeId, span: &tok.Span) -> ir.IrExprId {
+        mut e := ir.IrExpr::empty(.Construct, vec_ty, copy_span(span))
+        e.args.push(scalar_eid)
+        self.m.add_expr(move e)
+    }
+
+    fn clone_ir_expr(&mut self, eid: ir.IrExprId) -> ir.IrExprId {
+        if eid == ir.INVALID_ID { return ir.INVALID_ID }
+        // Copy out plain fields and child IDs before mutating self.m.exprs
+        kind := self.m.exprs[eid].kind
+        ty := self.m.exprs[eid].ty
+        span := copy_span(&self.m.exprs[eid].span)
+        int_val := self.m.exprs[eid].int_val
+        float_val := self.m.exprs[eid].float_val
+        bool_val := self.m.exprs[eid].bool_val
+        local_id := self.m.exprs[eid].local_id
+        global_id := self.m.exprs[eid].global_id
+        func_id := self.m.exprs[eid].func_id
+        field_idx := self.m.exprs[eid].field_idx
+        unary_op := self.m.exprs[eid].unary_op
+        bin_op := self.m.exprs[eid].bin_op
+        builtin_fn := self.m.exprs[eid].builtin_fn
+        old_lhs := self.m.exprs[eid].lhs
+        old_rhs := self.m.exprs[eid].rhs
+        old_extra := self.m.exprs[eid].extra
+        swizzle_len := self.m.exprs[eid].swizzle_len
+        sw0 := self.m.exprs[eid].sw0
+        sw1 := self.m.exprs[eid].sw1
+        sw2 := self.m.exprs[eid].sw2
+        sw3 := self.m.exprs[eid].sw3
+
+        mut old_args: []ir.IrExprId = []
+        for i in 0..i32(self.m.exprs[eid].args.len) {
+            old_args.push(self.m.exprs[eid].args[i])
+        }
+
+        new_lhs := self.clone_ir_expr(old_lhs)
+        new_rhs := self.clone_ir_expr(old_rhs)
+        new_extra := self.clone_ir_expr(old_extra)
+        mut new_args: []ir.IrExprId = []
+        for i in 0..i32(old_args.len) {
+            new_args.push(self.clone_ir_expr(old_args[i]))
+        }
+
+        self.m.add_expr(ir.IrExpr {
+            kind: kind,
+            ty: ty,
+            span: span,
+            int_val: int_val,
+            float_val: float_val,
+            bool_val: bool_val,
+            local_id: local_id,
+            global_id: global_id,
+            func_id: func_id,
+            field_idx: field_idx,
+            unary_op: unary_op,
+            bin_op: bin_op,
+            builtin_fn: builtin_fn,
+            lhs: new_lhs,
+            rhs: new_rhs,
+            extra: new_extra,
+            args: move new_args,
+            swizzle_len: swizzle_len,
+            sw0: sw0,
+            sw1: sw1,
+            sw2: sw2,
+            sw3: sw3,
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Expression Lowering & Typechecking
+    // -------------------------------------------------------------------------
+
+    fn lower_expr(&mut self, prog: &ast.Program, eid: ast.ExprId) -> Result<ir.IrExprId, string> {
+        if eid < 0 || eid >= i32(prog.exprs.len) {
+            return .Err("invalid expression id")
+        }
+        e := &prog.exprs[eid]
+        match e.kind {
+            .IntLit => {
+                ty := if e.is_unsigned { ir.TY_U32 } else { ir.TY_I32 }
+                mut ie := ir.IrExpr::empty(.IntLit, ty, copy_span(&e.span))
+                ie.int_val = e.int_val
+                id := self.m.add_expr(move ie)
+                .Ok(id)
+            },
+            .FloatLit => {
+                mut ie := ir.IrExpr::empty(.FloatLit, ir.TY_F32, copy_span(&e.span))
+                ie.float_val = e.float_val
+                id := self.m.add_expr(move ie)
+                .Ok(id)
+            },
+            .BoolLit => {
+                mut ie := ir.IrExpr::empty(.BoolLit, ir.TY_BOOL, copy_span(&e.span))
+                ie.bool_val = e.bool_val
+                id := self.m.add_expr(move ie)
+                .Ok(id)
+            },
+            .Ident => {
+                // Lookup order: local (innermost scope first) -> const -> global
+                lid := self.lookup_local(&e.name)
+                if lid != ir.INVALID_ID {
+                    lty := self.m.funcs[self.cur_func].locals[lid].ty
+                    mut ie := ir.IrExpr::empty(.LocalRef, lty, copy_span(&e.span))
+                    ie.local_id = lid
+                    id := self.m.add_expr(move ie)
+                    return .Ok(id)
+                }
+
+                cid := self.find_const(&e.name)
+                if cid != ir.INVALID_ID {
+                    cty := self.m.consts[cid].ty
+                    if cty == ir.TY_F32 {
+                        mut ie := ir.IrExpr::empty(.FloatLit, ir.TY_F32, copy_span(&e.span))
+                        ie.float_val = self.m.consts[cid].float_val
+                        id := self.m.add_expr(move ie)
+                        return .Ok(id)
+                    } else if cty == ir.TY_BOOL {
+                        mut ie := ir.IrExpr::empty(.BoolLit, ir.TY_BOOL, copy_span(&e.span))
+                        ie.bool_val = self.m.consts[cid].bool_val
+                        id := self.m.add_expr(move ie)
+                        return .Ok(id)
+                    } else {
+                        mut ie := ir.IrExpr::empty(.IntLit, cty, copy_span(&e.span))
+                        ie.int_val = self.m.consts[cid].int_val
+                        id := self.m.add_expr(move ie)
+                        return .Ok(id)
+                    }
+                }
+
+                gid := self.find_global(&e.name)
+                if gid != ir.INVALID_ID {
+                    gty := self.m.globals[gid].ty
+                    mut ie := ir.IrExpr::empty(.GlobalRef, gty, copy_span(&e.span))
+                    ie.global_id = gid
+                    id := self.m.add_expr(move ie)
+                    return .Ok(id)
+                }
+
+                .Err(err_at(&e.span, f"undefined identifier '{e.name}'"))
+            },
+            .Unary => {
+                lhs_id := self.lower_expr(prog, e.lhs)?
+                lty := self.m.exprs[lhs_id].ty
+                match e.unary_op {
+                    .Neg => {
+                        if !self.m.is_float_or_fvec(lty) && !self.is_signed_int_or_ivec(lty) {
+                            return .Err(err_at(&e.span, f"unary '-' not valid on type '{self.m.type_name(lty)}'"))
+                        }
+                    },
+                    .Not => {
+                        if lty != ir.TY_BOOL {
+                            return .Err(err_at(&e.span, f"unary '!' requires 'bool', got '{self.m.type_name(lty)}'"))
+                        }
+                    },
+                    .BitNot => {
+                        if !self.is_int_or_intvec(lty) {
+                            return .Err(err_at(&e.span, f"unary '~' requires integer scalar/vector, got '{self.m.type_name(lty)}'"))
+                        }
+                    },
+                }
+                mut ie := ir.IrExpr::empty(.Unary, lty, copy_span(&e.span))
+                ie.unary_op = e.unary_op
+                ie.lhs = lhs_id
+                id := self.m.add_expr(move ie)
+                .Ok(id)
+            },
+            .Binary => {
+                lhs_id := self.lower_expr(prog, e.lhs)?
+                rhs_id := self.lower_expr(prog, e.rhs)?
+                self.build_binary(e.bin_op, lhs_id, rhs_id, &e.span)
+            },
+            .Member => {
+                lhs_id := self.lower_expr(prog, e.lhs)?
+                lty := self.m.exprs[lhs_id].ty
+                lkind := self.m.types[lty].kind
+                if lkind == .Struct {
+                    sid := self.m.types[lty].struct_id
+                    mut found_idx: i32 = -1
+                    mut found_ty: ir.TypeId = ir.INVALID_ID
+                    for fi in 0..i32(self.m.structs[sid].fields.len) {
+                        if self.m.structs[sid].fields[fi].name == e.name {
+                            found_idx = fi
+                            found_ty = self.m.structs[sid].fields[fi].ty
+                            break
+                        }
+                    }
+                    if found_idx < 0 {
+                        sname := self.m.structs[sid].name.clone()
+                        return .Err(err_at(&e.span, f"struct '{sname}' has no field '{e.name}'"))
+                    }
+                    mut ie := ir.IrExpr::empty(.FieldAccess, found_ty, copy_span(&e.span))
+                    ie.lhs = lhs_id
+                    ie.field_idx = found_idx
+                    id := self.m.add_expr(move ie)
+                    return .Ok(id)
+                }
+                if lkind == .Vector {
+                    return self.lower_swizzle(lhs_id, lty, &e.name, &e.span)
+                }
+                .Err(err_at(&e.span, f"cannot access member '{e.name}' on type '{self.m.type_name(lty)}'"))
+            },
+            .Index => {
+                lhs_id := self.lower_expr(prog, e.lhs)?
+                rhs_id := self.lower_expr(prog, e.rhs)?
+                lty := self.m.exprs[lhs_id].ty
+                rty := self.m.exprs[rhs_id].ty
+                if rty != ir.TY_I32 && rty != ir.TY_U32 {
+                    return .Err(err_at(&e.span, f"index expression must be 'i32' or 'u32', got '{self.m.type_name(rty)}'"))
+                }
+                lkind := self.m.types[lty].kind
+                res_ty := match lkind {
+                    .Vector => self.m.types[lty].elem_ty,
+                    .Matrix => self.m.vector_of(self.m.types[lty].elem_ty, self.m.types[lty].count),
+                    .FixedArray | .RuntimeArray => self.m.types[lty].elem_ty,
+                    _ => ir.INVALID_ID,
+                }
+                if res_ty == ir.INVALID_ID {
+                    return .Err(err_at(&e.span, f"cannot index into type '{self.m.type_name(lty)}'"))
+                }
+                mut ie := ir.IrExpr::empty(.IndexAccess, res_ty, copy_span(&e.span))
+                ie.lhs = lhs_id
+                ie.rhs = rhs_id
+                id := self.m.add_expr(move ie)
+                .Ok(id)
+            },
+            .Ternary => {
+                cond_id := self.lower_expr(prog, e.lhs)?
+                if self.m.exprs[cond_id].ty != ir.TY_BOOL {
+                    return .Err(err_at(&e.span, f"ternary condition must be 'bool', got '{self.m.type_name(self.m.exprs[cond_id].ty)}'"))
+                }
+                mut t_id := self.lower_expr(prog, e.rhs)?
+                mut f_id := self.lower_expr(prog, e.extra)?
+                t_ty := self.m.exprs[t_id].ty
+                f_ty := self.m.exprs[f_id].ty
+                if t_ty == ir.TY_U32 && f_ty == ir.TY_I32 {
+                    f_id = self.try_coerce_int_to_u32(f_id, ir.TY_U32)
+                } else if f_ty == ir.TY_U32 && t_ty == ir.TY_I32 {
+                    t_id = self.try_coerce_int_to_u32(t_id, ir.TY_U32)
+                }
+                final_t := self.m.exprs[t_id].ty
+                final_f := self.m.exprs[f_id].ty
+                if final_t != final_f {
+                    return .Err(err_at(&e.span, f"ternary branches have mismatched types '{self.m.type_name(final_t)}' and '{self.m.type_name(final_f)}'"))
+                }
+                if self.is_opaque(final_t) {
+                    return .Err(err_at(&e.span, f"ternary cannot produce type '{self.m.type_name(final_t)}'"))
+                }
+                mut ie := ir.IrExpr::empty(.SelectExpr, final_t, copy_span(&e.span))
+                ie.lhs = cond_id
+                ie.rhs = t_id
+                ie.extra = f_id
+                id := self.m.add_expr(move ie)
+                .Ok(id)
+            },
+            .Call => self.lower_call(prog, eid),
+        }
+    }
+
+    fn build_binary(&mut self, op: ast.BinaryOp, lhs_in: ir.IrExprId, rhs_in: ir.IrExprId, span: &tok.Span) -> Result<ir.IrExprId, string> {
+        mut lhs_id := lhs_in
+        mut rhs_id := rhs_in
+        mut lt := self.m.exprs[lhs_id].ty
+        mut rt := self.m.exprs[rhs_id].ty
+
+        // Implicit non-negative i32 literal coercion when paired with u32 or uvec
+        if (lt == ir.TY_U32 || self.is_uint_or_uvec(lt)) && rt == ir.TY_I32 {
+            rhs_id = self.try_coerce_int_to_u32(rhs_id, ir.TY_U32)
+            rt = self.m.exprs[rhs_id].ty
+        } else if (rt == ir.TY_U32 || self.is_uint_or_uvec(rt)) && lt == ir.TY_I32 {
+            lhs_id = self.try_coerce_int_to_u32(lhs_id, ir.TY_U32)
+            lt = self.m.exprs[lhs_id].ty
+        }
+
+        match op {
+            .Add | .Sub | .Mul | .Div | .Mod => {
+                // Matrix operations
+                if self.m.is_matrix(lt) || self.m.is_matrix(rt) {
+                    if op == .Mul {
+                        // matN * matN -> matN
+                        if lt == rt && self.m.is_matrix(lt) {
+                            mut ie := ir.IrExpr::empty(.Binary, lt, copy_span(span))
+                            ie.bin_op = op
+                            ie.lhs = lhs_id
+                            ie.rhs = rhs_id
+                            id := self.m.add_expr(move ie)
+                            return .Ok(id)
+                        }
+                        // matN * vecN -> vecN
+                        if self.m.is_matrix(lt) && self.m.is_vector(rt) &&
+                           self.m.types[rt].elem_ty == ir.TY_F32 &&
+                           self.m.types[lt].count == self.m.types[rt].count {
+                            mut ie := ir.IrExpr::empty(.Binary, rt, copy_span(span))
+                            ie.bin_op = op
+                            ie.lhs = lhs_id
+                            ie.rhs = rhs_id
+                            id := self.m.add_expr(move ie)
+                            return .Ok(id)
+                        }
+                        // vecN * matN -> vecN
+                        if self.m.is_vector(lt) && self.m.is_matrix(rt) &&
+                           self.m.types[lt].elem_ty == ir.TY_F32 &&
+                           self.m.types[lt].count == self.m.types[rt].count {
+                            mut ie := ir.IrExpr::empty(.Binary, lt, copy_span(span))
+                            ie.bin_op = op
+                            ie.lhs = lhs_id
+                            ie.rhs = rhs_id
+                            id := self.m.add_expr(move ie)
+                            return .Ok(id)
+                        }
+                        // matN * f32 -> matN
+                        if self.m.is_matrix(lt) && rt == ir.TY_F32 {
+                            mut ie := ir.IrExpr::empty(.Binary, lt, copy_span(span))
+                            ie.bin_op = op
+                            ie.lhs = lhs_id
+                            ie.rhs = rhs_id
+                            id := self.m.add_expr(move ie)
+                            return .Ok(id)
+                        }
+                        // f32 * matN -> matN
+                        if lt == ir.TY_F32 && self.m.is_matrix(rt) {
+                            mut ie := ir.IrExpr::empty(.Binary, rt, copy_span(span))
+                            ie.bin_op = op
+                            ie.lhs = lhs_id
+                            ie.rhs = rhs_id
+                            id := self.m.add_expr(move ie)
+                            return .Ok(id)
+                        }
+                    } else if (op == .Add || op == .Sub) && lt == rt && self.m.is_matrix(lt) {
+                        mut ie := ir.IrExpr::empty(.Binary, lt, copy_span(span))
+                        ie.bin_op = op
+                        ie.lhs = lhs_id
+                        ie.rhs = rhs_id
+                        id := self.m.add_expr(move ie)
+                        return .Ok(id)
+                    }
+                    return .Err(err_at(span, f"invalid matrix binary op '{op}' between '{self.m.type_name(lt)}' and '{self.m.type_name(rt)}'"))
+                }
+
+                // Vector + scalar or scalar + vector -> splat scalar into vec so IR backends get clean matching types
+                if self.m.is_vector(lt) && rt == self.m.types[lt].elem_ty && self.is_numeric_scalar(rt) {
+                    rhs_id = self.splat_scalar_to_vec(rhs_id, lt, span)
+                    rt = lt
+                } else if self.m.is_vector(rt) && lt == self.m.types[rt].elem_ty && self.is_numeric_scalar(lt) {
+                    lhs_id = self.splat_scalar_to_vec(lhs_id, rt, span)
+                    lt = rt
+                }
+
+                if lt != rt || !self.is_numeric_or_numvec(lt) {
+                    return .Err(err_at(span, f"invalid arithmetic op '{op}' between '{self.m.type_name(lt)}' and '{self.m.type_name(rt)}'"))
+                }
+                mut ie := ir.IrExpr::empty(.Binary, lt, copy_span(span))
+                ie.bin_op = op
+                ie.lhs = lhs_id
+                ie.rhs = rhs_id
+                id := self.m.add_expr(move ie)
+                return .Ok(id)
+            },
+            .Eq | .NotEq => {
+                if lt != rt || !self.m.is_scalar(lt) {
+                    return .Err(err_at(span, f"comparison '{op}' requires matching scalar types, got '{self.m.type_name(lt)}' and '{self.m.type_name(rt)}'"))
+                }
+                mut ie := ir.IrExpr::empty(.Binary, ir.TY_BOOL, copy_span(span))
+                ie.bin_op = op
+                ie.lhs = lhs_id
+                ie.rhs = rhs_id
+                id := self.m.add_expr(move ie)
+                return .Ok(id)
+            },
+            .Lt | .LtEq | .Gt | .GtEq => {
+                if lt != rt || !self.is_numeric_scalar(lt) {
+                    return .Err(err_at(span, f"ordering '{op}' requires matching numeric scalar types, got '{self.m.type_name(lt)}' and '{self.m.type_name(rt)}'"))
+                }
+                mut ie := ir.IrExpr::empty(.Binary, ir.TY_BOOL, copy_span(span))
+                ie.bin_op = op
+                ie.lhs = lhs_id
+                ie.rhs = rhs_id
+                id := self.m.add_expr(move ie)
+                return .Ok(id)
+            },
+            .LogAnd | .LogOr => {
+                if lt != ir.TY_BOOL || rt != ir.TY_BOOL {
+                    return .Err(err_at(span, f"logical '{op}' requires 'bool' operands, got '{self.m.type_name(lt)}' and '{self.m.type_name(rt)}'"))
+                }
+                mut ie := ir.IrExpr::empty(.Binary, ir.TY_BOOL, copy_span(span))
+                ie.bin_op = op
+                ie.lhs = lhs_id
+                ie.rhs = rhs_id
+                id := self.m.add_expr(move ie)
+                return .Ok(id)
+            },
+            .BitAnd | .BitOr | .BitXor | .Shl | .Shr => {
+                // Allow int-vector op matching int-scalar by splatting
+                if self.m.is_vector(lt) && self.is_int_or_intvec(lt) && rt == self.m.types[lt].elem_ty {
+                    rhs_id = self.splat_scalar_to_vec(rhs_id, lt, span)
+                    rt = lt
+                } else if self.m.is_vector(rt) && self.is_int_or_intvec(rt) && lt == self.m.types[rt].elem_ty {
+                    lhs_id = self.splat_scalar_to_vec(lhs_id, rt, span)
+                    lt = rt
+                }
+                if lt != rt || !self.is_int_or_intvec(lt) {
+                    return .Err(err_at(span, f"bitwise op '{op}' requires matching integer types, got '{self.m.type_name(lt)}' and '{self.m.type_name(rt)}'"))
+                }
+                mut ie := ir.IrExpr::empty(.Binary, lt, copy_span(span))
+                ie.bin_op = op
+                ie.lhs = lhs_id
+                ie.rhs = rhs_id
+                id := self.m.add_expr(move ie)
+                return .Ok(id)
+            },
+        }
+        .Err(err_at(span, f"unsupported binary operator '{op}'"))
+    }
+
+    fn lower_swizzle(&mut self, lhs_id: ir.IrExprId, vec_ty: ir.TypeId, sw: &string, span: &tok.Span) -> Result<ir.IrExprId, string> {
+        slen := i32(sw.len)
+        if slen < 1 || slen > 4 {
+            return .Err(err_at(span, f"invalid swizzle '.{sw}': length must be 1..4"))
+        }
+        vec_count := self.m.types[vec_ty].count
+        elem_ty := self.m.types[vec_ty].elem_ty
+
+        mut set_kind: i32 = 0 // 1 = xyzw, 2 = rgba
+        mut comps: []i32 = [0, 0, 0, 0]
+
+        for i in 0..slen {
+            ch := sw[i]
+            mut idx: i32 = -1
+            mut cur_set: i32 = 0
+            if ch == 120 { idx = 0; cur_set = 1 }       // 'x'
+            else if ch == 121 { idx = 1; cur_set = 1 }  // 'y'
+            else if ch == 122 { idx = 2; cur_set = 1 }  // 'z'
+            else if ch == 119 { idx = 3; cur_set = 1 }  // 'w'
+            else if ch == 114 { idx = 0; cur_set = 2 }  // 'r'
+            else if ch == 103 { idx = 1; cur_set = 2 }  // 'g'
+            else if ch == 98 { idx = 2; cur_set = 2 }   // 'b'
+            else if ch == 97 { idx = 3; cur_set = 2 }   // 'a'
+            else {
+                return .Err(err_at(span, f"invalid swizzle character in '.{sw}'"))
+            }
+
+            if set_kind == 0 {
+                set_kind = cur_set
+            } else if set_kind != cur_set {
+                return .Err(err_at(span, f"cannot mix xyzw and rgba swizzle sets in '.{sw}'"))
+            }
+
+            if idx >= vec_count {
+                return .Err(err_at(span, f"swizzle '.{sw}' out of bounds for '{self.m.type_name(vec_ty)}'"))
+            }
+            comps[i] = idx
+        }
+
+        res_ty := if slen == 1 { elem_ty } else { self.m.vector_of(elem_ty, slen) }
+        mut ie := ir.IrExpr::empty(.Swizzle, res_ty, copy_span(span))
+        ie.lhs = lhs_id
+        ie.swizzle_len = slen
+        ie.sw0 = comps[0]
+        ie.sw1 = comps[1]
+        ie.sw2 = comps[2]
+        ie.sw3 = comps[3]
+        id := self.m.add_expr(move ie)
+        .Ok(id)
+    }
+
+    // -------------------------------------------------------------------------
+    // Calls: scalar casts, vec/mat/struct constructors, builtins, user functions
+    // -------------------------------------------------------------------------
+
+    fn lower_call(&mut self, prog: &ast.Program, eid: ast.ExprId) -> Result<ir.IrExprId, string> {
+        e := &prog.exprs[eid]
+        name := e.name.clone()
+        span := copy_span(&e.span)
+
+        // 1. Scalar casts: f32(x), i32(x), u32(x), bool(x)
+        cast_ty := if name == "f32" { ir.TY_F32 }
+                   else if name == "i32" { ir.TY_I32 }
+                   else if name == "u32" { ir.TY_U32 }
+                   else if name == "bool" { ir.TY_BOOL }
+                   else { ir.INVALID_ID }
+        if cast_ty != ir.INVALID_ID {
+            if i32(e.args.len) != 1 {
+                return .Err(err_at(&span, f"cast '{name}()' expects 1 argument, got {e.args.len}"))
+            }
+            arg_id := self.lower_expr(prog, e.args[0])?
+            arg_ty := self.m.exprs[arg_id].ty
+            if !self.m.is_scalar(arg_ty) {
+                return .Err(err_at(&span, f"cannot cast non-scalar type '{self.m.type_name(arg_ty)}' to '{name}'"))
+            }
+            if arg_ty == cast_ty {
+                return .Ok(arg_id)
+            }
+            mut ie := ir.IrExpr::empty(.Cast, cast_ty, span)
+            ie.lhs = arg_id
+            id := self.m.add_expr(move ie)
+            return .Ok(id)
+        }
+
+        // 2. Vector constructors
+        vec_ty := if name == "vec2" { ir.TY_VEC2 }
+                  else if name == "vec3" { ir.TY_VEC3 }
+                  else if name == "vec4" { ir.TY_VEC4 }
+                  else if name == "ivec2" { ir.TY_IVEC2 }
+                  else if name == "ivec3" { ir.TY_IVEC3 }
+                  else if name == "ivec4" { ir.TY_IVEC4 }
+                  else if name == "uvec2" { ir.TY_UVEC2 }
+                  else if name == "uvec3" { ir.TY_UVEC3 }
+                  else if name == "uvec4" { ir.TY_UVEC4 }
+                  else { ir.INVALID_ID }
+        if vec_ty != ir.INVALID_ID {
+            return self.lower_vec_construct(prog, eid, vec_ty, &span)
+        }
+
+        // 3. Matrix constructors
+        mat_ty := if name == "mat2" { ir.TY_MAT2 }
+                  else if name == "mat3" { ir.TY_MAT3 }
+                  else if name == "mat4" { ir.TY_MAT4 }
+                  else { ir.INVALID_ID }
+        if mat_ty != ir.INVALID_ID {
+            return self.lower_mat_construct(prog, eid, mat_ty, &span)
+        }
+
+        // 4. Struct constructors
+        sid := self.find_struct(&name)
+        if sid != ir.INVALID_ID {
+            return self.lower_struct_construct(prog, eid, sid, &span)
+        }
+
+        // 5. Builtin functions
+        if self.is_builtin_name(&name) {
+            return self.lower_builtin_call(prog, eid, &name, &span)
+        }
+
+        // 6. User functions
+        fid := self.find_func(&name)
+        if fid != ir.INVALID_ID {
+            pcount := self.m.funcs[fid].param_count
+            if i32(e.args.len) != pcount {
+                return .Err(err_at(&span, f"function '{name}' expects {pcount} argument(s), got {e.args.len}"))
+            }
+            mut ir_args: []ir.IrExprId = []
+            for ai in 0..pcount {
+                mut arg_id := self.lower_expr(prog, e.args[ai])?
+                pty := self.m.funcs[fid].locals[ai].ty
+                arg_id = self.try_coerce_int_to_u32(arg_id, pty)
+                aty := self.m.exprs[arg_id].ty
+                if aty != pty {
+                    return .Err(err_at(&span, f"argument {ai} of '{name}': expected '{self.m.type_name(pty)}', got '{self.m.type_name(aty)}'"))
+                }
+                ir_args.push(arg_id)
+            }
+            ret_ty := self.m.funcs[fid].ret_ty
+            mut ie := ir.IrExpr::empty(.CallUser, ret_ty, span)
+            ie.func_id = fid
+            ie.args = move ir_args
+            id := self.m.add_expr(move ie)
+            return .Ok(id)
+        }
+
+        .Err(err_at(&span, f"unknown function or constructor '{name}'"))
+    }
+
+    fn lower_vec_construct(&mut self, prog: &ast.Program, eid: ast.ExprId, vec_ty: ir.TypeId, span: &tok.Span) -> Result<ir.IrExprId, string> {
+        e := &prog.exprs[eid]
+        elem_ty := self.m.types[vec_ty].elem_ty
+        expected := self.m.types[vec_ty].count
+        nargs := i32(e.args.len)
+
+        if nargs == 0 {
+            // Zero splat constructor e.g. vec3()
+            mut zero_id: ir.IrExprId = ir.INVALID_ID
+            if elem_ty == ir.TY_F32 {
+                mut z := ir.IrExpr::empty(.FloatLit, ir.TY_F32, copy_span(span))
+                z.float_val = 0.0
+                zero_id = self.m.add_expr(move z)
+            } else {
+                mut z := ir.IrExpr::empty(.IntLit, elem_ty, copy_span(span))
+                z.int_val = 0
+                zero_id = self.m.add_expr(move z)
+            }
+            id := self.splat_scalar_to_vec(zero_id, vec_ty, span)
+            return .Ok(id)
+        }
+
+        // Single-argument same-dimension vector conversion (e.g., vec2(uvec2), ivec2(uvec2))
+        if nargs == 1 {
+            mut first := self.lower_expr(prog, e.args[0])?
+            if elem_ty == ir.TY_F32 {
+                first = self.try_coerce_lit_to_f32(first)
+            } else if elem_ty == ir.TY_U32 {
+                first = self.try_coerce_int_to_u32(first, ir.TY_U32)
+            }
+            fty := self.m.exprs[first].ty
+            if fty == vec_ty {
+                return .Ok(first)
+            }
+            if fty == elem_ty {
+                mut ie := ir.IrExpr::empty(.Construct, vec_ty, copy_span(span))
+                ie.args.push(first)
+                id := self.m.add_expr(move ie)
+                return .Ok(id)
+            }
+            if self.m.is_vector(fty) && self.m.types[fty].count == expected {
+                src_elem := self.m.types[fty].elem_ty
+                mut cast_args: []ir.IrExprId = []
+                for ci in 0..expected {
+                    src := if ci == 0 { first } else { self.clone_ir_expr(first) }
+                    mut sw := ir.IrExpr::empty(.Swizzle, src_elem, copy_span(span))
+                    sw.lhs = src
+                    sw.swizzle_len = 1
+                    sw.sw0 = ci
+                    sw_id := self.m.add_expr(move sw)
+
+                    mut cast_e := ir.IrExpr::empty(.Cast, elem_ty, copy_span(span))
+                    cast_e.lhs = sw_id
+                    cast_id := self.m.add_expr(move cast_e)
+                    cast_args.push(cast_id)
+                }
+                mut ie := ir.IrExpr::empty(.Construct, vec_ty, copy_span(span))
+                ie.args = move cast_args
+                id := self.m.add_expr(move ie)
+                return .Ok(id)
+            }
+            return .Err(err_at(span, f"invalid argument type '{self.m.type_name(fty)}' in '{self.m.type_name(vec_ty)}' constructor"))
+        }
+
+        mut ir_args: []ir.IrExprId = []
+        mut total: i32 = 0
+        for i in 0..nargs {
+            mut aid := self.lower_expr(prog, e.args[i])?
+            if elem_ty == ir.TY_F32 {
+                aid = self.try_coerce_lit_to_f32(aid)
+            } else if elem_ty == ir.TY_U32 {
+                aid = self.try_coerce_int_to_u32(aid, ir.TY_U32)
+            }
+            aty := self.m.exprs[aid].ty
+            if aty == elem_ty {
+                total += 1
+            } else if self.m.is_vector(aty) && self.m.types[aty].elem_ty == elem_ty {
+                total += self.m.types[aty].count
+            } else {
+                return .Err(err_at(span, f"invalid argument type '{self.m.type_name(aty)}' in '{self.m.type_name(vec_ty)}' constructor"))
+            }
+            ir_args.push(aid)
+        }
+
+        if total != expected {
+            return .Err(err_at(span, f"'{self.m.type_name(vec_ty)}' constructor expects {expected} components (or 1 scalar splat), got {total}"))
+        }
+
+        mut ie := ir.IrExpr::empty(.Construct, vec_ty, copy_span(span))
+        ie.args = move ir_args
+        id := self.m.add_expr(move ie)
+        .Ok(id)
+    }
+
+    fn lower_mat_construct(&mut self, prog: &ast.Program, eid: ast.ExprId, mat_ty: ir.TypeId, span: &tok.Span) -> Result<ir.IrExprId, string> {
+        e := &prog.exprs[eid]
+        n := self.m.types[mat_ty].count
+        col_ty := self.m.vector_of(ir.TY_F32, n)
+        nargs := i32(e.args.len)
+
+        mut ir_args: []ir.IrExprId = []
+        for i in 0..nargs {
+            mut aid := self.lower_expr(prog, e.args[i])?
+            aid = self.try_coerce_lit_to_f32(aid)
+            ir_args.push(aid)
+        }
+
+        // 1 arg: matN(matN) identity or matN(f32) diagonal
+        if nargs == 1 {
+            aty := self.m.exprs[ir_args[0]].ty
+            if aty == mat_ty {
+                return .Ok(ir_args[0])
+            }
+            if aty == ir.TY_F32 {
+                mut ie := ir.IrExpr::empty(.Construct, mat_ty, copy_span(span))
+                ie.args = move ir_args
+                id := self.m.add_expr(move ie)
+                return .Ok(id)
+            }
+            return .Err(err_at(span, f"invalid 1-arg '{self.m.type_name(mat_ty)}' constructor argument '{self.m.type_name(aty)}'"))
+        }
+
+        // n column vectors
+        if nargs == n {
+            for i in 0..n {
+                aty := self.m.exprs[ir_args[i]].ty
+                if aty != col_ty {
+                    return .Err(err_at(span, f"'{self.m.type_name(mat_ty)}' column {i} expects '{self.m.type_name(col_ty)}', got '{self.m.type_name(aty)}'"))
+                }
+            }
+            mut ie := ir.IrExpr::empty(.Construct, mat_ty, copy_span(span))
+            ie.args = move ir_args
+            id := self.m.add_expr(move ie)
+            return .Ok(id)
+        }
+
+        // n*n scalars -> group into n column vectors so SPIR-V & MSL both receive clean columns
+        if nargs == n * n {
+            for i in 0..(n * n) {
+                aty := self.m.exprs[ir_args[i]].ty
+                if aty != ir.TY_F32 {
+                    return .Err(err_at(span, f"'{self.m.type_name(mat_ty)}' scalar element {i} expects 'f32', got '{self.m.type_name(aty)}'"))
+                }
+            }
+            mut cols: []ir.IrExprId = []
+            for c in 0..n {
+                mut col_args: []ir.IrExprId = []
+                for r in 0..n {
+                    col_args.push(ir_args[c * n + r])
+                }
+                mut col_e := ir.IrExpr::empty(.Construct, col_ty, copy_span(span))
+                col_e.args = move col_args
+                col_id := self.m.add_expr(move col_e)
+                cols.push(col_id)
+            }
+            mut ie := ir.IrExpr::empty(.Construct, mat_ty, copy_span(span))
+            ie.args = move cols
+            id := self.m.add_expr(move ie)
+            return .Ok(id)
+        }
+
+        .Err(err_at(span, f"'{self.m.type_name(mat_ty)}' constructor expects 1 scalar, {n} column vectors, or {n * n} scalars, got {nargs}"))
+    }
+
+    fn lower_struct_construct(&mut self, prog: &ast.Program, eid: ast.ExprId, sid: ir.StructId, span: &tok.Span) -> Result<ir.IrExprId, string> {
+        e := &prog.exprs[eid]
+        fcount := i32(self.m.structs[sid].fields.len)
+        sname := self.m.structs[sid].name.clone()
+        sty := self.m.structs[sid].type_id
+
+        if i32(e.args.len) != fcount {
+            return .Err(err_at(span, f"struct '{sname}' constructor expects {fcount} field(s), got {e.args.len}"))
+        }
+
+        mut ir_args: []ir.IrExprId = []
+        for i in 0..fcount {
+            mut aid := self.lower_expr(prog, e.args[i])?
+            fty := self.m.structs[sid].fields[i].ty
+            aid = self.try_coerce_int_to_u32(aid, fty)
+            aty := self.m.exprs[aid].ty
+            if aty != fty {
+                fname := self.m.structs[sid].fields[i].name.clone()
+                return .Err(err_at(span, f"field '{fname}' of struct '{sname}': expected '{self.m.type_name(fty)}', got '{self.m.type_name(aty)}'"))
+            }
+            ir_args.push(aid)
+        }
+
+        mut ie := ir.IrExpr::empty(.Construct, sty, copy_span(span))
+        ie.args = move ir_args
+        id := self.m.add_expr(move ie)
+        .Ok(id)
+    }
+
+    fn is_builtin_name(&self, name: &string) -> bool {
+        name == "abs" || name == "sign" || name == "floor" || name == "ceil" ||
+        name == "round" || name == "trunc" || name == "fract" || name == "min" ||
+        name == "max" || name == "clamp" || name == "mix" || name == "step" ||
+        name == "smoothstep" || name == "sqrt" || name == "inversesqrt" || name == "pow" ||
+        name == "exp" || name == "exp2" || name == "log" || name == "log2" ||
+        name == "sin" || name == "cos" || name == "tan" || name == "asin" ||
+        name == "acos" || name == "atan" || name == "atan2" || name == "fma" ||
+        name == "degrees" || name == "radians" || name == "length" || name == "distance" ||
+        name == "dot" || name == "cross" || name == "normalize" || name == "reflect" ||
+        name == "refract" || name == "select" || name == "dpdx" || name == "dpdy" ||
+        name == "fwidth" || name == "sample" || name == "sample_lod" || name == "tex_load" ||
+        name == "tex_store" || name == "tex_size" || name == "array_len"
+    }
+
+    fn emit_builtin(&mut self, bfn: ir.BuiltinFn, ret_ty: ir.TypeId, move args: []ir.IrExprId, span: &tok.Span) -> ir.IrExprId {
+        mut ie := ir.IrExpr::empty(.CallBuiltin, ret_ty, copy_span(span))
+        ie.builtin_fn = bfn
+        ie.args = move args
+        self.m.add_expr(move ie)
+    }
+
+    // Harmonize 2 or 3 arguments for component-wise builtins by coercing i32->u32
+    // and splatting scalar arguments to match a vector argument.
+    fn harmonize_componentwise(&mut self, args: &mut []ir.IrExprId, allow_int: bool, name: &string, span: &tok.Span) -> Result<ir.TypeId, string> {
+        n := i32(args.len)
+        // Find target vector type if any argument is a vector, and detect if any is u32/uvec
+        mut vec_ty: ir.TypeId = ir.INVALID_ID
+        mut has_u32: bool = false
+        for i in 0..n {
+            t := self.m.exprs[args[i]].ty
+            if self.m.is_vector(t) {
+                if vec_ty == ir.INVALID_ID {
+                    vec_ty = t
+                } else if vec_ty != t {
+                    return .Err(err_at(span, f"builtin '{name}' vector arguments have mismatched types '{self.m.type_name(vec_ty)}' and '{self.m.type_name(t)}'"))
+                }
+            }
+            if self.is_uint_or_uvec(t) {
+                has_u32 = true
+            }
+        }
+
+        if has_u32 {
+            for i in 0..n {
+                if self.m.exprs[args[i]].ty == ir.TY_I32 {
+                    args[i] = self.try_coerce_int_to_u32(args[i], ir.TY_U32)
+                }
+            }
+        }
+
+        mut target_ty := if vec_ty != ir.INVALID_ID { vec_ty } else { self.m.exprs[args[0]].ty }
+        if allow_int {
+            if !self.is_numeric_or_numvec(target_ty) {
+                return .Err(err_at(span, f"builtin '{name}' expects numeric scalar/vector, got '{self.m.type_name(target_ty)}'"))
+            }
+        } else {
+            if !self.m.is_float_or_fvec(target_ty) {
+                return .Err(err_at(span, f"builtin '{name}' expects float scalar/vector, got '{self.m.type_name(target_ty)}'"))
+            }
+        }
+
+        elem_ty := self.m.scalar_elem(target_ty)
+        for i in 0..n {
+            t := self.m.exprs[args[i]].ty
+            if t == target_ty {
+                continue
+            }
+            if self.m.is_vector(target_ty) && t == elem_ty {
+                args[i] = self.splat_scalar_to_vec(args[i], target_ty, span)
+            } else {
+                return .Err(err_at(span, f"builtin '{name}' argument {i}: expected '{self.m.type_name(target_ty)}' or '{self.m.type_name(elem_ty)}', got '{self.m.type_name(t)}'"))
+            }
+        }
+
+        .Ok(target_ty)
+    }
+
+    fn lower_builtin_call(&mut self, prog: &ast.Program, eid: ast.ExprId, name: &string, span: &tok.Span) -> Result<ir.IrExprId, string> {
+        e := &prog.exprs[eid]
+        nargs := i32(e.args.len)
+
+        mut args: []ir.IrExprId = []
+        for i in 0..nargs {
+            aid := self.lower_expr(prog, e.args[i])?
+            args.push(aid)
+        }
+
+        // select(cond, a, b) -> emit SelectExpr directly!
+        if name == "select" {
+            if nargs != 3 {
+                return .Err(err_at(span, f"builtin 'select' expects 3 arguments, got {nargs}"))
+            }
+            if self.m.exprs[args[0]].ty != ir.TY_BOOL {
+                return .Err(err_at(span, f"builtin 'select' condition must be 'bool', got '{self.m.type_name(self.m.exprs[args[0]].ty)}'"))
+            }
+            mut a_id := args[1]
+            mut b_id := args[2]
+            at := self.m.exprs[a_id].ty
+            bt := self.m.exprs[b_id].ty
+            if at == ir.TY_U32 && bt == ir.TY_I32 {
+                b_id = self.try_coerce_int_to_u32(b_id, ir.TY_U32)
+            } else if bt == ir.TY_U32 && at == ir.TY_I32 {
+                a_id = self.try_coerce_int_to_u32(a_id, ir.TY_U32)
+            }
+            final_a := self.m.exprs[a_id].ty
+            final_b := self.m.exprs[b_id].ty
+            if final_a != final_b || self.is_opaque(final_a) {
+                return .Err(err_at(span, f"builtin 'select' value types mismatch or invalid: '{self.m.type_name(final_a)}' vs '{self.m.type_name(final_b)}'"))
+            }
+            mut ie := ir.IrExpr::empty(.SelectExpr, final_a, copy_span(span))
+            ie.lhs = args[0]
+            ie.rhs = a_id
+            ie.extra = b_id
+            id := self.m.add_expr(move ie)
+            return .Ok(id)
+        }
+
+        // 1-arg signed-or-float math: abs, sign
+        if name == "abs" || name == "sign" {
+            if nargs != 1 {
+                return .Err(err_at(span, f"builtin '{name}' expects 1 argument, got {nargs}"))
+            }
+            t := self.m.exprs[args[0]].ty
+            if !self.m.is_float_or_fvec(t) && !self.is_signed_int_or_ivec(t) {
+                return .Err(err_at(span, f"builtin '{name}' expects float or signed int scalar/vector, got '{self.m.type_name(t)}'"))
+            }
+            bfn := if name == "abs" { ir.BuiltinFn.Abs } else { ir.BuiltinFn.Sign }
+            id := self.emit_builtin(bfn, t, move args, span)
+            return .Ok(id)
+        }
+
+        // 1-arg float/fvec math & derivatives (and 2-arg atan -> Atan2)
+        if name == "atan" && nargs == 2 {
+            t := self.harmonize_componentwise(&mut args, false, name, span)?
+            id := self.emit_builtin(.Atan2, t, move args, span)
+            return .Ok(id)
+        }
+
+        unary_float_bfn := if name == "floor" { ir.BuiltinFn.Floor }
+            else if name == "ceil" { ir.BuiltinFn.Ceil }
+            else if name == "round" { ir.BuiltinFn.Round }
+            else if name == "trunc" { ir.BuiltinFn.Trunc }
+            else if name == "fract" { ir.BuiltinFn.Fract }
+            else if name == "sqrt" { ir.BuiltinFn.Sqrt }
+            else if name == "inversesqrt" { ir.BuiltinFn.InverseSqrt }
+            else if name == "exp" { ir.BuiltinFn.Exp }
+            else if name == "exp2" { ir.BuiltinFn.Exp2 }
+            else if name == "log" { ir.BuiltinFn.Log }
+            else if name == "log2" { ir.BuiltinFn.Log2 }
+            else if name == "sin" { ir.BuiltinFn.Sin }
+            else if name == "cos" { ir.BuiltinFn.Cos }
+            else if name == "tan" { ir.BuiltinFn.Tan }
+            else if name == "asin" { ir.BuiltinFn.Asin }
+            else if name == "acos" { ir.BuiltinFn.Acos }
+            else if name == "atan" { ir.BuiltinFn.Atan }
+            else if name == "degrees" { ir.BuiltinFn.Degrees }
+            else if name == "radians" { ir.BuiltinFn.Radians }
+            else if name == "dpdx" { ir.BuiltinFn.Dpdx }
+            else if name == "dpdy" { ir.BuiltinFn.Dpdy }
+            else if name == "fwidth" { ir.BuiltinFn.Fwidth }
+            else { ir.BuiltinFn.None }
+
+        if unary_float_bfn != .None {
+            if nargs != 1 {
+                return .Err(err_at(span, f"builtin '{name}' expects 1 argument, got {nargs}"))
+            }
+            t := self.m.exprs[args[0]].ty
+            if !self.m.is_float_or_fvec(t) {
+                return .Err(err_at(span, f"builtin '{name}' expects float scalar/vector, got '{self.m.type_name(t)}'"))
+            }
+            id := self.emit_builtin(unary_float_bfn, t, move args, span)
+            return .Ok(id)
+        }
+
+        // 2-arg numeric: min, max
+        if name == "min" || name == "max" {
+            if nargs != 2 {
+                return .Err(err_at(span, f"builtin '{name}' expects 2 arguments, got {nargs}"))
+            }
+            t := self.harmonize_componentwise(&mut args, true, name, span)?
+            bfn := if name == "min" { ir.BuiltinFn.Min } else { ir.BuiltinFn.Max }
+            id := self.emit_builtin(bfn, t, move args, span)
+            return .Ok(id)
+        }
+
+        // 2-arg float: pow, atan2, step
+        if name == "pow" || name == "atan2" || name == "step" {
+            if nargs != 2 {
+                return .Err(err_at(span, f"builtin '{name}' expects 2 arguments, got {nargs}"))
+            }
+            t := self.harmonize_componentwise(&mut args, false, name, span)?
+            bfn := if name == "pow" { ir.BuiltinFn.Pow }
+                   else if name == "atan2" { ir.BuiltinFn.Atan2 }
+                   else { ir.BuiltinFn.Step }
+            id := self.emit_builtin(bfn, t, move args, span)
+            return .Ok(id)
+        }
+
+        // 3-arg numeric: clamp
+        if name == "clamp" {
+            if nargs != 3 {
+                return .Err(err_at(span, f"builtin 'clamp' expects 3 arguments, got {nargs}"))
+            }
+            t := self.harmonize_componentwise(&mut args, true, name, span)?
+            id := self.emit_builtin(.Clamp, t, move args, span)
+            return .Ok(id)
+        }
+
+        // 3-arg float: mix, smoothstep, fma
+        if name == "mix" || name == "smoothstep" || name == "fma" {
+            if nargs != 3 {
+                return .Err(err_at(span, f"builtin '{name}' expects 3 arguments, got {nargs}"))
+            }
+            t := self.harmonize_componentwise(&mut args, false, name, span)?
+            bfn := if name == "mix" { ir.BuiltinFn.Mix }
+                   else if name == "smoothstep" { ir.BuiltinFn.Smoothstep }
+                   else { ir.BuiltinFn.Fma }
+            id := self.emit_builtin(bfn, t, move args, span)
+            return .Ok(id)
+        }
+
+        // Geometry & Vector functions
+        if name == "length" {
+            if nargs != 1 {
+                return .Err(err_at(span, f"builtin 'length' expects 1 argument, got {nargs}"))
+            }
+            t := self.m.exprs[args[0]].ty
+            if !self.m.is_float_or_fvec(t) {
+                return .Err(err_at(span, f"builtin 'length' expects float scalar/vector, got '{self.m.type_name(t)}'"))
+            }
+            id := self.emit_builtin(.Length, ir.TY_F32, move args, span)
+            return .Ok(id)
+        }
+
+        if name == "distance" || name == "dot" {
+            if nargs != 2 {
+                return .Err(err_at(span, f"builtin '{name}' expects 2 arguments, got {nargs}"))
+            }
+            t0 := self.m.exprs[args[0]].ty
+            t1 := self.m.exprs[args[1]].ty
+            if t0 != t1 || !self.m.is_float_or_fvec(t0) {
+                return .Err(err_at(span, f"builtin '{name}' expects matching float scalar/vector arguments, got '{self.m.type_name(t0)}' and '{self.m.type_name(t1)}'"))
+            }
+            bfn := if name == "distance" { ir.BuiltinFn.Distance } else { ir.BuiltinFn.Dot }
+            id := self.emit_builtin(bfn, ir.TY_F32, move args, span)
+            return .Ok(id)
+        }
+
+        if name == "cross" {
+            if nargs != 2 {
+                return .Err(err_at(span, f"builtin 'cross' expects 2 arguments, got {nargs}"))
+            }
+            t0 := self.m.exprs[args[0]].ty
+            t1 := self.m.exprs[args[1]].ty
+            if t0 != ir.TY_VEC3 || t1 != ir.TY_VEC3 {
+                return .Err(err_at(span, f"builtin 'cross' expects two 'vec3' arguments, got '{self.m.type_name(t0)}' and '{self.m.type_name(t1)}'"))
+            }
+            id := self.emit_builtin(.Cross, ir.TY_VEC3, move args, span)
+            return .Ok(id)
+        }
+
+        if name == "normalize" {
+            if nargs != 1 {
+                return .Err(err_at(span, f"builtin 'normalize' expects 1 argument, got {nargs}"))
+            }
+            t := self.m.exprs[args[0]].ty
+            if !self.m.is_float_or_fvec(t) {
+                return .Err(err_at(span, f"builtin 'normalize' expects float scalar/vector, got '{self.m.type_name(t)}'"))
+            }
+            id := self.emit_builtin(.Normalize, t, move args, span)
+            return .Ok(id)
+        }
+
+        if name == "reflect" {
+            if nargs != 2 {
+                return .Err(err_at(span, f"builtin 'reflect' expects 2 arguments, got {nargs}"))
+            }
+            t0 := self.m.exprs[args[0]].ty
+            t1 := self.m.exprs[args[1]].ty
+            if t0 != t1 || !self.m.is_float_or_fvec(t0) {
+                return .Err(err_at(span, f"builtin 'reflect' expects matching float scalar/vector arguments, got '{self.m.type_name(t0)}' and '{self.m.type_name(t1)}'"))
+            }
+            id := self.emit_builtin(.Reflect, t0, move args, span)
+            return .Ok(id)
+        }
+
+        if name == "refract" {
+            if nargs != 3 {
+                return .Err(err_at(span, f"builtin 'refract' expects 3 arguments, got {nargs}"))
+            }
+            t0 := self.m.exprs[args[0]].ty
+            t1 := self.m.exprs[args[1]].ty
+            t2 := self.m.exprs[args[2]].ty
+            if t0 != t1 || !self.m.is_float_or_fvec(t0) || t2 != ir.TY_F32 {
+                return .Err(err_at(span, f"builtin 'refract' expects (fvec, fvec, f32), got ('{self.m.type_name(t0)}', '{self.m.type_name(t1)}', '{self.m.type_name(t2)}')"))
+            }
+            id := self.emit_builtin(.Refract, t0, move args, span)
+            return .Ok(id)
+        }
+
+        // Texture & image operations
+        if name == "sample" {
+            if nargs != 3 {
+                return .Err(err_at(span, f"builtin 'sample' expects 3 arguments (tex, sampler, uv), got {nargs}"))
+            }
+            if self.m.exprs[args[0]].ty != ir.TY_TEXTURE2D ||
+               self.m.exprs[args[1]].ty != ir.TY_SAMPLER ||
+               self.m.exprs[args[2]].ty != ir.TY_VEC2 {
+                return .Err(err_at(span, "builtin 'sample' expects (texture2d, sampler, vec2)"))
+            }
+            id := self.emit_builtin(.Sample, ir.TY_VEC4, move args, span)
+            return .Ok(id)
+        }
+
+        if name == "sample_lod" {
+            if nargs != 4 {
+                return .Err(err_at(span, f"builtin 'sample_lod' expects 4 arguments (tex, sampler, uv, lod), got {nargs}"))
+            }
+            args[3] = self.try_coerce_lit_to_f32(args[3])
+            if self.m.exprs[args[0]].ty != ir.TY_TEXTURE2D ||
+               self.m.exprs[args[1]].ty != ir.TY_SAMPLER ||
+               self.m.exprs[args[2]].ty != ir.TY_VEC2 ||
+               self.m.exprs[args[3]].ty != ir.TY_F32 {
+                return .Err(err_at(span, "builtin 'sample_lod' expects (texture2d, sampler, vec2, f32)"))
+            }
+            id := self.emit_builtin(.SampleLod, ir.TY_VEC4, move args, span)
+            return .Ok(id)
+        }
+
+        if name == "tex_load" {
+            if nargs != 2 {
+                return .Err(err_at(span, f"builtin 'tex_load' expects 2 arguments (tex, coord), got {nargs}"))
+            }
+            tt := self.m.exprs[args[0]].ty
+            ct := self.m.exprs[args[1]].ty
+            if (tt != ir.TY_TEXTURE2D && tt != ir.TY_STORAGE_TEX) ||
+               (ct != ir.TY_IVEC2 && ct != ir.TY_UVEC2) {
+                return .Err(err_at(span, "builtin 'tex_load' expects (texture2d|storage_tex2d, ivec2|uvec2)"))
+            }
+            id := self.emit_builtin(.TexLoad, ir.TY_VEC4, move args, span)
+            return .Ok(id)
+        }
+
+        if name == "tex_store" {
+            if nargs != 3 {
+                return .Err(err_at(span, f"builtin 'tex_store' expects 3 arguments (tex, coord, color), got {nargs}"))
+            }
+            tt := self.m.exprs[args[0]].ty
+            ct := self.m.exprs[args[1]].ty
+            vt := self.m.exprs[args[2]].ty
+            if tt != ir.TY_STORAGE_TEX ||
+               (ct != ir.TY_IVEC2 && ct != ir.TY_UVEC2) ||
+               vt != ir.TY_VEC4 {
+                return .Err(err_at(span, "builtin 'tex_store' expects (storage_tex2d, ivec2|uvec2, vec4)"))
+            }
+            id := self.emit_builtin(.TexStore, ir.TY_VOID, move args, span)
+            return .Ok(id)
+        }
+
+        if name == "tex_size" {
+            if nargs != 1 {
+                return .Err(err_at(span, f"builtin 'tex_size' expects 1 argument (tex), got {nargs}"))
+            }
+            tt := self.m.exprs[args[0]].ty
+            if tt != ir.TY_TEXTURE2D && tt != ir.TY_STORAGE_TEX {
+                return .Err(err_at(span, "builtin 'tex_size' expects (texture2d|storage_tex2d)"))
+            }
+            id := self.emit_builtin(.TexSize, ir.TY_UVEC2, move args, span)
+            return .Ok(id)
+        }
+
+        if name == "array_len" {
+            if nargs != 1 {
+                return .Err(err_at(span, f"builtin 'array_len' expects 1 argument (buf), got {nargs}"))
+            }
+            bt := self.m.exprs[args[0]].ty
+            if self.m.types[bt].kind != .RuntimeArray {
+                return .Err(err_at(span, f"builtin 'array_len' expects a runtime array buffer, got '{self.m.type_name(bt)}'"))
+            }
+            id := self.emit_builtin(.ArrayLen, ir.TY_U32, move args, span)
+            return .Ok(id)
+        }
+
+        .Err(err_at(span, f"unhandled builtin '{name}'"))
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Statement Lowering & Lvalue Validation
+    // -------------------------------------------------------------------------
+
+    fn validate_lvalue(&self, eid: ir.IrExprId, span: &tok.Span) -> Result<bool, string> {
+        mut cur := eid
+        while true {
+            e := &self.m.exprs[cur]
+            match e.kind {
+                .LocalRef => {
+                    loc := &self.m.funcs[self.cur_func].locals[e.local_id]
+                    if !loc.is_mut {
+                        return .Err(err_at(span, f"cannot assign to immutable local '{loc.name}'"))
+                    }
+                    return .Ok(true)
+                },
+                .GlobalRef => {
+                    g := &self.m.globals[e.global_id]
+                    if g.storage != .StorageReadWrite {
+                        return .Err(err_at(span, f"cannot assign to read-only global '{g.name}'"))
+                    }
+                    return .Ok(true)
+                },
+                .FieldAccess | .IndexAccess => {
+                    cur = e.lhs
+                },
+                .Swizzle => {
+                    // Reject duplicate swizzle components on assignment LHS (e.g., v.xx = ...)
+                    if e.swizzle_len >= 2 {
+                        mut cs: []i32 = [e.sw0, e.sw1, e.sw2, e.sw3]
+                        for i in 0..e.swizzle_len {
+                            for j in (i + 1)..e.swizzle_len {
+                                if cs[i] == cs[j] {
+                                    return .Err(err_at(span, "duplicate swizzle component in assignment target"))
+                                }
+                            }
+                        }
+                    }
+                    cur = e.lhs
+                },
+                _ => return .Err(err_at(span, "invalid assignment target")),
+            }
+        }
+        .Ok(true)
+    }
+
+    fn lower_stmt(&mut self, prog: &ast.Program, sid: ast.StmtId) -> Result<ir.IrStmtId, string> {
+        if sid < 0 || sid >= i32(prog.stmts.len) {
+            return .Err("invalid statement id")
+        }
+        s := &prog.stmts[sid]
+        match s.kind {
+            .Block => {
+                self.push_scope()
+                mut ir_stmts: []ir.IrStmtId = []
+                for i in 0..i32(s.stmts.len) {
+                    sub := self.lower_stmt(prog, s.stmts[i])?
+                    ir_stmts.push(sub)
+                }
+                self.pop_scope()
+                mut ist := ir.IrStmt::empty(.Block, copy_span(&s.span))
+                ist.stmts = move ir_stmts
+                id := self.m.add_stmt(move ist)
+                .Ok(id)
+            },
+            .VarDecl => {
+                if self.declared_in_current_scope(&s.name) {
+                    return .Err(err_at(&s.span, f"variable '{s.name}' already declared in this scope"))
+                }
+
+                mut decl_ty: ir.TypeId = ir.INVALID_ID
+                mut init_id: ir.IrExprId = ir.INVALID_ID
+
+                if s.type_expr != ast.INVALID_ID && s.expr != ast.INVALID_ID {
+                    decl_ty = self.resolve_type(prog, s.type_expr)?
+                    if self.is_opaque(decl_ty) {
+                        return .Err(err_at(&s.span, f"local variable '{s.name}' cannot have type '{self.m.type_name(decl_ty)}'"))
+                    }
+                    init_id = self.lower_expr(prog, s.expr)?
+                    init_id = self.try_coerce_int_to_u32(init_id, decl_ty)
+                    ity := self.m.exprs[init_id].ty
+                    if ity != decl_ty {
+                        return .Err(err_at(&s.span, f"variable '{s.name}' declared as '{self.m.type_name(decl_ty)}' but initialized with '{self.m.type_name(ity)}'"))
+                    }
+                } else if s.type_expr != ast.INVALID_ID {
+                    decl_ty = self.resolve_type(prog, s.type_expr)?
+                    if self.is_opaque(decl_ty) {
+                        return .Err(err_at(&s.span, f"local variable '{s.name}' cannot have type '{self.m.type_name(decl_ty)}'"))
+                    }
+                    init_id = ir.INVALID_ID
+                } else if s.expr != ast.INVALID_ID {
+                    init_id = self.lower_expr(prog, s.expr)?
+                    decl_ty = self.m.exprs[init_id].ty
+                    if self.is_opaque(decl_ty) {
+                        return .Err(err_at(&s.span, f"local variable '{s.name}' cannot have type '{self.m.type_name(decl_ty)}'"))
+                    }
+                } else {
+                    return .Err(err_at(&s.span, f"variable '{s.name}' requires either a type annotation or initializer"))
+                }
+
+                lid := i32(self.m.funcs[self.cur_func].locals.len)
+                self.m.funcs[self.cur_func].locals.push(ir.IrLocal {
+                    name: s.name.clone(),
+                    ty: decl_ty,
+                    is_param: false,
+                    is_mut: s.is_mut,
+                    io: ast.IoAttr::empty(),
+                })
+                self.scope_entries.push(ScopeEntry {
+                    name: s.name.clone(),
+                    local_id: lid,
+                })
+
+                mut ist := ir.IrStmt::empty(.LocalInit, copy_span(&s.span))
+                ist.local_id = lid
+                ist.expr = init_id
+                id := self.m.add_stmt(move ist)
+                .Ok(id)
+            },
+            .Assign => {
+                target_id := self.lower_expr(prog, s.target_expr)?
+                self.validate_lvalue(target_id, &s.span)?
+                target_ty := self.m.exprs[target_id].ty
+                mut val_id := self.lower_expr(prog, s.expr)?
+
+                if s.assign_op == .Assign {
+                    val_id = self.try_coerce_int_to_u32(val_id, target_ty)
+                    vty := self.m.exprs[val_id].ty
+                    if vty != target_ty {
+                        return .Err(err_at(&s.span, f"assignment type mismatch: cannot assign '{self.m.type_name(vty)}' to '{self.m.type_name(target_ty)}'"))
+                    }
+                    mut ist := ir.IrStmt::empty(.Store, copy_span(&s.span))
+                    ist.target_expr = target_id
+                    ist.expr = val_id
+                    id := self.m.add_stmt(move ist)
+                    return .Ok(id)
+                }
+
+                // Desugar compound assignments (+=, -=, *=, /=) into Store(target, Binary(op, cloned_target, rhs))
+                bin_op := match s.assign_op {
+                    .AddAssign => ast.BinaryOp.Add,
+                    .SubAssign => ast.BinaryOp.Sub,
+                    .MulAssign => ast.BinaryOp.Mul,
+                    .DivAssign => ast.BinaryOp.Div,
+                    .Assign => ast.BinaryOp.Add,
+                }
+                cloned_target := self.clone_ir_expr(target_id)
+                rhs_bin := self.build_binary(bin_op, cloned_target, val_id, &s.span)?
+                rty := self.m.exprs[rhs_bin].ty
+                if rty != target_ty {
+                    return .Err(err_at(&s.span, f"compound assignment result type '{self.m.type_name(rty)}' does not match target type '{self.m.type_name(target_ty)}'"))
+                }
+                mut ist := ir.IrStmt::empty(.Store, copy_span(&s.span))
+                ist.target_expr = target_id
+                ist.expr = rhs_bin
+                id := self.m.add_stmt(move ist)
+                .Ok(id)
+            },
+            .ExprStmt => {
+                eid := self.lower_expr(prog, s.expr)?
+                mut ist := ir.IrStmt::empty(.ExprStmt, copy_span(&s.span))
+                ist.expr = eid
+                id := self.m.add_stmt(move ist)
+                .Ok(id)
+            },
+            .If => {
+                cond_id := self.lower_expr(prog, s.expr)?
+                if self.m.exprs[cond_id].ty != ir.TY_BOOL {
+                    return .Err(err_at(&s.span, f"'if' condition must be 'bool', got '{self.m.type_name(self.m.exprs[cond_id].ty)}'"))
+                }
+                then_id := self.lower_stmt(prog, s.then_stmt)?
+                else_id := if s.else_stmt != ast.INVALID_ID {
+                    self.lower_stmt(prog, s.else_stmt)?
+                } else {
+                    ir.INVALID_ID
+                }
+                mut ist := ir.IrStmt::empty(.If, copy_span(&s.span))
+                ist.expr = cond_id
+                ist.then_stmt = then_id
+                ist.else_stmt = else_id
+                id := self.m.add_stmt(move ist)
+                .Ok(id)
+            },
+            .While => {
+                cond_id := self.lower_expr(prog, s.expr)?
+                if self.m.exprs[cond_id].ty != ir.TY_BOOL {
+                    return .Err(err_at(&s.span, f"'while' condition must be 'bool', got '{self.m.type_name(self.m.exprs[cond_id].ty)}'"))
+                }
+                self.loop_depth += 1
+                body_id := self.lower_stmt(prog, s.then_stmt)?
+                self.loop_depth -= 1
+
+                mut ist := ir.IrStmt::empty(.While, copy_span(&s.span))
+                ist.expr = cond_id
+                ist.then_stmt = body_id
+                ist.continue_stmt = ir.INVALID_ID
+                id := self.m.add_stmt(move ist)
+                .Ok(id)
+            },
+            .For => {
+                // Desugar For { init_stmt, cond_expr, step_stmt, body_stmt } into:
+                // Block { [init_stmt?, While { expr: cond_or_true, then_stmt: body, continue_stmt: step_stmt }] }
+                self.push_scope()
+                mut block_stmts: []ir.IrStmtId = []
+
+                if s.init_stmt != ast.INVALID_ID {
+                    init_ir := self.lower_stmt(prog, s.init_stmt)?
+                    block_stmts.push(init_ir)
+                }
+
+                cond_ir := if s.expr != ast.INVALID_ID {
+                    cid := self.lower_expr(prog, s.expr)?
+                    if self.m.exprs[cid].ty != ir.TY_BOOL {
+                        self.pop_scope()
+                        return .Err(err_at(&s.span, f"'for' condition must be 'bool', got '{self.m.type_name(self.m.exprs[cid].ty)}'"))
+                    }
+                    cid
+                } else {
+                    mut b := ir.IrExpr::empty(.BoolLit, ir.TY_BOOL, copy_span(&s.span))
+                    b.bool_val = true
+                    self.m.add_expr(move b)
+                }
+
+                step_ir := if s.step_stmt != ast.INVALID_ID {
+                    self.lower_stmt(prog, s.step_stmt)?
+                } else {
+                    ir.INVALID_ID
+                }
+
+                self.loop_depth += 1
+                body_ir := self.lower_stmt(prog, s.then_stmt)?
+                self.loop_depth -= 1
+
+                self.pop_scope()
+
+                mut w := ir.IrStmt::empty(.While, copy_span(&s.span))
+                w.expr = cond_ir
+                w.then_stmt = body_ir
+                w.continue_stmt = step_ir
+                w_id := self.m.add_stmt(move w)
+                block_stmts.push(w_id)
+
+                mut blk := ir.IrStmt::empty(.Block, copy_span(&s.span))
+                blk.stmts = move block_stmts
+                id := self.m.add_stmt(move blk)
+                .Ok(id)
+            },
+            .Return => {
+                if s.expr == ast.INVALID_ID {
+                    if self.cur_ret_ty != ir.TY_VOID {
+                        return .Err(err_at(&s.span, f"missing return value: expected '{self.m.type_name(self.cur_ret_ty)}'"))
+                    }
+                    ist := ir.IrStmt::empty(.Return, copy_span(&s.span))
+                    id := self.m.add_stmt(move ist)
+                    return .Ok(id)
+                }
+                if self.cur_ret_ty == ir.TY_VOID {
+                    return .Err(err_at(&s.span, "cannot return a value from a void function"))
+                }
+                mut val_id := self.lower_expr(prog, s.expr)?
+                val_id = self.try_coerce_int_to_u32(val_id, self.cur_ret_ty)
+                vty := self.m.exprs[val_id].ty
+                if vty != self.cur_ret_ty {
+                    return .Err(err_at(&s.span, f"return type mismatch: expected '{self.m.type_name(self.cur_ret_ty)}', got '{self.m.type_name(vty)}'"))
+                }
+                mut ist := ir.IrStmt::empty(.Return, copy_span(&s.span))
+                ist.expr = val_id
+                id := self.m.add_stmt(move ist)
+                .Ok(id)
+            },
+            .Break => {
+                if self.loop_depth <= 0 {
+                    return .Err(err_at(&s.span, "'break' outside of loop"))
+                }
+                ist := ir.IrStmt::empty(.Break, copy_span(&s.span))
+                id := self.m.add_stmt(move ist)
+                .Ok(id)
+            },
+            .Continue => {
+                if self.loop_depth <= 0 {
+                    return .Err(err_at(&s.span, "'continue' outside of loop"))
+                }
+                ist := ir.IrStmt::empty(.Continue, copy_span(&s.span))
+                id := self.m.add_stmt(move ist)
+                .Ok(id)
+            },
+            .Discard => {
+                ist := ir.IrStmt::empty(.Discard, copy_span(&s.span))
+                id := self.m.add_stmt(move ist)
+                .Ok(id)
+            },
+        }
+    }
+}
+
+// =============================================================================
+// Self-Tests
+// =============================================================================
+
+fn mk_named_ty(p: &mut ast.Program, name: string) -> ast.TypeExprId {
+    p.add_type_expr(ast.TypeExpr {
+        kind: .Named,
+        name: name.clone(),
+        elem: ast.INVALID_ID,
+        array_len: 0,
+        span: tok.Span::zero(),
+    })
+}
+
+fn mk_float(p: &mut ast.Program, v: f64) -> ast.ExprId {
+    mut e := ast.Expr::empty(.FloatLit, tok.Span::zero())
+    e.float_val = v
+    p.add_expr(move e)
+}
+
+fn mk_int(p: &mut ast.Program, v: i64, unsigned: bool) -> ast.ExprId {
+    mut e := ast.Expr::empty(.IntLit, tok.Span::zero())
+    e.int_val = v
+    e.is_unsigned = unsigned
+    p.add_expr(move e)
+}
+
+fn mk_ident(p: &mut ast.Program, name: string) -> ast.ExprId {
+    mut e := ast.Expr::empty(.Ident, tok.Span::zero())
+    e.name = name.clone()
+    p.add_expr(move e)
+}
+
+fn mk_call(p: &mut ast.Program, name: string, move args: []ast.ExprId) -> ast.ExprId {
+    mut e := ast.Expr::empty(.Call, tok.Span::zero())
+    e.name = name.clone()
+    e.args = move args
+    p.add_expr(move e)
+}
+
+@test
+fn test_std430_struct_layout() {
+    mut prog := ast.Program::empty()
+
+    // struct Particle { a: f32, pos: vec3, mass: f32, vel: vec2 }
+    // Expected std430:
+    //   a:    offset 0  (size 4, align 4)
+    //   pos:  offset 16 (size 12, align 16)
+    //   mass: offset 28 (size 4, align 4)
+    //   vel:  offset 32 (size 8, align 8)
+    //   total: cur_off=40, max_align=16 -> size_bytes = 48, align_bytes = 16
+    t_f32 := mk_named_ty(&mut prog, "f32")
+    t_vec3 := mk_named_ty(&mut prog, "vec3")
+    t_vec2 := mk_named_ty(&mut prog, "vec2")
+
+    mut fields: []ast.StructFieldDecl = []
+    fields.push(ast.StructFieldDecl { name: "a", type_expr: t_f32, io: ast.IoAttr::empty(), span: tok.Span::zero() })
+    fields.push(ast.StructFieldDecl { name: "pos", type_expr: t_vec3, io: ast.IoAttr { has_location: true, location: 0, builtin: .None, flat: false }, span: tok.Span::zero() })
+    fields.push(ast.StructFieldDecl { name: "mass", type_expr: t_f32, io: ast.IoAttr::empty(), span: tok.Span::zero() })
+    fields.push(ast.StructFieldDecl { name: "vel", type_expr: t_vec2, io: ast.IoAttr::empty(), span: tok.Span::zero() })
+
+    prog.structs.push(ast.StructDecl {
+        name: "Particle",
+        fields: move fields,
+        span: tok.Span::zero(),
+    })
+
+    // Runtime array global of Particle
+    t_part := mk_named_ty(&mut prog, "Particle")
+    t_rta := prog.add_type_expr(ast.TypeExpr {
+        kind: .RuntimeArray,
+        name: "",
+        elem: t_part,
+        array_len: 0,
+        span: tok.Span::zero(),
+    })
+    prog.globals.push(ast.GlobalVarDecl {
+        name: "particles",
+        storage: .StorageReadWrite,
+        set: 0,
+        binding: 0,
+        type_expr: t_rta,
+        span: tok.Span::zero(),
+    })
+
+    res := check(&prog)
+    match res {
+        .Ok(m) => {
+            assert(m.structs.len == 1)
+            ps := &m.structs[0]
+            assert(ps.fields[0].offset == 0)
+            assert(ps.fields[1].offset == 16)
+            assert(ps.fields[1].io.has_location)
+            assert(ps.fields[1].io.location == 0)
+            assert(ps.fields[2].offset == 28)
+            assert(ps.fields[3].offset == 32)
+            assert(ps.align_bytes == 16)
+            assert(ps.size_bytes == 48)
+            assert(m.globals.len == 1)
+            assert(m.globals[0].is_runtime_array_buffer)
+            assert(m.types[m.globals[0].ty].stride_bytes == 48)
+        },
+        .Err(msg) => {
+            assert(false, f"unexpected error: {msg}")
+        },
+    }
+}
+
+@test
+fn test_lowering_consts_splat_desugar() {
+    mut prog := ast.Program::empty()
+
+    // const SCALE: f32 = 2.0 * 3.0;
+    t_f32 := mk_named_ty(&mut prog, "f32")
+    t_vec3 := mk_named_ty(&mut prog, "vec3")
+    t_u32 := mk_named_ty(&mut prog, "u32")
+    t_i32 := mk_named_ty(&mut prog, "i32")
+
+    f2 := mk_float(&mut prog, 2.0)
+    f3 := mk_float(&mut prog, 3.0)
+    mut c_mul := ast.Expr::empty(.Binary, tok.Span::zero())
+    c_mul.bin_op = .Mul
+    c_mul.lhs = f2
+    c_mul.rhs = f3
+    c_mul_id := prog.add_expr(move c_mul)
+    prog.consts.push(ast.ConstDecl {
+        name: "SCALE",
+        type_expr: t_f32,
+        value: c_mul_id,
+        span: tok.Span::zero(),
+    })
+
+    // fn helper(v: vec3, n: u32) -> vec3 {
+    //   var acc: vec3 = vec3(1, 0, 0);
+    //   acc += v * SCALE;
+    //   var k: u32 = 0;
+    //   for (var i: i32 = 0; i < 4; i += 1) {
+    //     k += n + 1;
+    //   }
+    //   let m = mix(acc, v, 0.5);
+    //   let s = select(k > 0, m.zyx, v);
+    //   return s;
+    // }
+    // var acc: vec3 = vec3(1, 0, 0);
+    i1 := mk_int(&mut prog, 1, false)
+    i0a := mk_int(&mut prog, 0, false)
+    i0b := mk_int(&mut prog, 0, false)
+    v3_call := mk_call(&mut prog, "vec3", [i1, i0a, i0b])
+    mut st_acc := ast.Stmt::empty(.VarDecl, tok.Span::zero())
+    st_acc.name = "acc"
+    st_acc.is_mut = true
+    st_acc.type_expr = t_vec3
+    st_acc.expr = v3_call
+    st_acc_id := prog.add_stmt(move st_acc)
+
+    // acc += v * SCALE;
+    acc_ref := mk_ident(&mut prog, "acc")
+    v_ref1 := mk_ident(&mut prog, "v")
+    sc_ref := mk_ident(&mut prog, "SCALE")
+    mut v_mul_sc := ast.Expr::empty(.Binary, tok.Span::zero())
+    v_mul_sc.bin_op = .Mul
+    v_mul_sc.lhs = v_ref1
+    v_mul_sc.rhs = sc_ref
+    v_mul_sc_id := prog.add_expr(move v_mul_sc)
+    mut st_add := ast.Stmt::empty(.Assign, tok.Span::zero())
+    st_add.target_expr = acc_ref
+    st_add.assign_op = .AddAssign
+    st_add.expr = v_mul_sc_id
+    st_add_id := prog.add_stmt(move st_add)
+
+    // var k: u32 = 0;
+    k_init := mk_int(&mut prog, 0, false)
+    mut st_k := ast.Stmt::empty(.VarDecl, tok.Span::zero())
+    st_k.name = "k"
+    st_k.is_mut = true
+    st_k.type_expr = t_u32
+    st_k.expr = k_init
+    st_k_id := prog.add_stmt(move st_k)
+
+    // for (var i: i32 = 0; i < 4; i += 1) { k += n + 1; }
+    i_init_val := mk_int(&mut prog, 0, false)
+    mut st_for_init := ast.Stmt::empty(.VarDecl, tok.Span::zero())
+    st_for_init.name = "i"
+    st_for_init.is_mut = true
+    st_for_init.type_expr = t_i32
+    st_for_init.expr = i_init_val
+    st_for_init_id := prog.add_stmt(move st_for_init)
+
+    i_ref1 := mk_ident(&mut prog, "i")
+    lit4 := mk_int(&mut prog, 4, false)
+    mut for_cond := ast.Expr::empty(.Binary, tok.Span::zero())
+    for_cond.bin_op = .Lt
+    for_cond.lhs = i_ref1
+    for_cond.rhs = lit4
+    for_cond_id := prog.add_expr(move for_cond)
+
+    i_ref2 := mk_ident(&mut prog, "i")
+    lit1a := mk_int(&mut prog, 1, false)
+    mut st_for_step := ast.Stmt::empty(.Assign, tok.Span::zero())
+    st_for_step.target_expr = i_ref2
+    st_for_step.assign_op = .AddAssign
+    st_for_step.expr = lit1a
+    st_for_step_id := prog.add_stmt(move st_for_step)
+
+    k_ref1 := mk_ident(&mut prog, "k")
+    n_ref := mk_ident(&mut prog, "n")
+    lit1b := mk_int(&mut prog, 1, false)
+    mut n_plus_1 := ast.Expr::empty(.Binary, tok.Span::zero())
+    n_plus_1.bin_op = .Add
+    n_plus_1.lhs = n_ref
+    n_plus_1.rhs = lit1b
+    n_plus_1_id := prog.add_expr(move n_plus_1)
+    mut st_k_add := ast.Stmt::empty(.Assign, tok.Span::zero())
+    st_k_add.target_expr = k_ref1
+    st_k_add.assign_op = .AddAssign
+    st_k_add.expr = n_plus_1_id
+    st_k_add_id := prog.add_stmt(move st_k_add)
+
+    mut st_for_body := ast.Stmt::empty(.Block, tok.Span::zero())
+    st_for_body.stmts.push(st_k_add_id)
+    st_for_body_id := prog.add_stmt(move st_for_body)
+
+    mut st_for := ast.Stmt::empty(.For, tok.Span::zero())
+    st_for.init_stmt = st_for_init_id
+    st_for.expr = for_cond_id
+    st_for.step_stmt = st_for_step_id
+    st_for.then_stmt = st_for_body_id
+    st_for_id := prog.add_stmt(move st_for)
+
+    // let m = mix(acc, v, 0.5);
+    acc_ref2 := mk_ident(&mut prog, "acc")
+    v_ref2 := mk_ident(&mut prog, "v")
+    f_half := mk_float(&mut prog, 0.5)
+    mix_call := mk_call(&mut prog, "mix", [acc_ref2, v_ref2, f_half])
+    mut st_m := ast.Stmt::empty(.VarDecl, tok.Span::zero())
+    st_m.name = "m"
+    st_m.is_mut = false
+    st_m.expr = mix_call
+    st_m_id := prog.add_stmt(move st_m)
+
+    // let s = select(k > 0, m.zyx, v);
+    k_ref2 := mk_ident(&mut prog, "k")
+    lit0_k := mk_int(&mut prog, 0, false)
+    mut k_gt_0 := ast.Expr::empty(.Binary, tok.Span::zero())
+    k_gt_0.bin_op = .Gt
+    k_gt_0.lhs = k_ref2
+    k_gt_0.rhs = lit0_k
+    k_gt_0_id := prog.add_expr(move k_gt_0)
+
+    m_ref := mk_ident(&mut prog, "m")
+    mut m_zyx := ast.Expr::empty(.Member, tok.Span::zero())
+    m_zyx.lhs = m_ref
+    m_zyx.name = "zyx"
+    m_zyx_id := prog.add_expr(move m_zyx)
+
+    v_ref3 := mk_ident(&mut prog, "v")
+    sel_call := mk_call(&mut prog, "select", [k_gt_0_id, m_zyx_id, v_ref3])
+    mut st_s := ast.Stmt::empty(.VarDecl, tok.Span::zero())
+    st_s.name = "s"
+    st_s.is_mut = false
+    st_s.expr = sel_call
+    st_s_id := prog.add_stmt(move st_s)
+
+    // return s;
+    s_ref := mk_ident(&mut prog, "s")
+    mut st_ret := ast.Stmt::empty(.Return, tok.Span::zero())
+    st_ret.expr = s_ref
+    st_ret_id := prog.add_stmt(move st_ret)
+
+    mut body := ast.Stmt::empty(.Block, tok.Span::zero())
+    body.stmts.push(st_acc_id)
+    body.stmts.push(st_add_id)
+    body.stmts.push(st_k_id)
+    body.stmts.push(st_for_id)
+    body.stmts.push(st_m_id)
+    body.stmts.push(st_s_id)
+    body.stmts.push(st_ret_id)
+    body_id := prog.add_stmt(move body)
+
+    mut params: []ast.ParamDecl = []
+    params.push(ast.ParamDecl { name: "v", type_expr: t_vec3, io: ast.IoAttr::empty(), span: tok.Span::zero() })
+    params.push(ast.ParamDecl { name: "n", type_expr: t_u32, io: ast.IoAttr::empty(), span: tok.Span::zero() })
+
+    prog.funcs.push(ast.FuncDecl {
+        name: "helper",
+        is_entry: false,
+        stage: .Compute,
+        workgroup_x: 1,
+        workgroup_y: 1,
+        workgroup_z: 1,
+        params: move params,
+        ret_type: t_vec3,
+        ret_io: ast.IoAttr::empty(),
+        body: body_id,
+        span: tok.Span::zero(),
+    })
+
+    res := check(&prog)
+    match res {
+        .Ok(m) => {
+            assert(m.consts.len == 1)
+            assert(m.consts[0].float_val == 6.0)
+            assert(m.funcs.len == 1)
+            f := &m.funcs[0]
+            assert(f.param_count == 2)
+            // params: v, n + locals: acc, k, i, m, s => 7 locals
+            assert(f.locals.len == 7)
+            // Check body block
+            b_stmt := &m.stmts[f.body]
+            assert(b_stmt.kind == .Block)
+            assert(b_stmt.stmts.len == 7)
+            // Check compound assign desugared to Store + Binary(.Add)
+            add_stmt := &m.stmts[b_stmt.stmts[1]]
+            assert(add_stmt.kind == .Store)
+            assert(m.exprs[add_stmt.expr].kind == .Binary)
+            assert(m.exprs[add_stmt.expr].bin_op == .Add)
+            // Check For desugared into Block { [LocalInit(i), While { continue_stmt != INVALID }] }
+            for_blk := &m.stmts[b_stmt.stmts[3]]
+            assert(for_blk.kind == .Block)
+            assert(for_blk.stmts.len == 2)
+            assert(m.stmts[for_blk.stmts[0]].kind == .LocalInit)
+            while_st := &m.stmts[for_blk.stmts[1]]
+            assert(while_st.kind == .While)
+            assert(while_st.continue_stmt != ir.INVALID_ID)
+            // Check mix splatted its 3rd arg (0.5) to Construct(vec3, [0.5])
+            m_init := &m.stmts[b_stmt.stmts[4]]
+            mix_e := &m.exprs[m_init.expr]
+            assert(mix_e.kind == .CallBuiltin)
+            assert(mix_e.builtin_fn == .Mix)
+            assert(m.exprs[mix_e.args[2]].kind == .Construct)
+            assert(m.exprs[mix_e.args[2]].ty == ir.TY_VEC3)
+            // Check select lowered to SelectExpr with Swizzle(m, zyx)
+            s_init := &m.stmts[b_stmt.stmts[5]]
+            sel_e := &m.exprs[s_init.expr]
+            assert(sel_e.kind == .SelectExpr)
+            sw_e := &m.exprs[sel_e.rhs]
+            assert(sw_e.kind == .Swizzle)
+            assert(sw_e.swizzle_len == 3)
+            assert(sw_e.sw0 == 2 && sw_e.sw1 == 1 && sw_e.sw2 == 0)
+        },
+        .Err(msg) => {
+            assert(false, f"unexpected error: {msg}")
+        },
+    }
+}
+
+@test
+fn test_error_checks() {
+    // Writing to immutable local must fail
+    mut prog := ast.Program::empty()
+    t_f32 := mk_named_ty(&mut prog, "f32")
+    f1 := mk_float(&mut prog, 1.0)
+    mut st_let := ast.Stmt::empty(.VarDecl, tok.Span::zero())
+    st_let.name = "x"
+    st_let.is_mut = false
+    st_let.type_expr = t_f32
+    st_let.expr = f1
+    st_let_id := prog.add_stmt(move st_let)
+
+    x_ref := mk_ident(&mut prog, "x")
+    f2 := mk_float(&mut prog, 2.0)
+    mut st_asgn := ast.Stmt::empty(.Assign, tok.Span::zero())
+    st_asgn.target_expr = x_ref
+    st_asgn.assign_op = .Assign
+    st_asgn.expr = f2
+    st_asgn_id := prog.add_stmt(move st_asgn)
+
+    mut body := ast.Stmt::empty(.Block, tok.Span::zero())
+    body.stmts.push(st_let_id)
+    body.stmts.push(st_asgn_id)
+    body_id := prog.add_stmt(move body)
+
+    prog.funcs.push(ast.FuncDecl {
+        name: "bad",
+        is_entry: false,
+        stage: .Compute,
+        workgroup_x: 1,
+        workgroup_y: 1,
+        workgroup_z: 1,
+        params: [],
+        ret_type: ast.INVALID_ID,
+        ret_io: ast.IoAttr::empty(),
+        body: body_id,
+        span: tok.Span::zero(),
+    })
+
+    res := check(&prog)
+    match res {
+        .Ok(_) => assert(false, "expected error assigning to immutable local"),
+        .Err(_) => assert(true),
+    }
+
+    // Texture storage class mismatch must fail
+    mut prog2 := ast.Program::empty()
+    t_f32_2 := mk_named_ty(&mut prog2, "f32")
+    prog2.globals.push(ast.GlobalVarDecl {
+        name: "bad_tex",
+        storage: .Texture,
+        set: 0,
+        binding: 0,
+        type_expr: t_f32_2,
+        span: tok.Span::zero(),
+    })
+    match check(&prog2) {
+        .Ok(_) => assert(false, "expected error for non-texture2d Texture global"),
+        .Err(_) => assert(true),
+    }
+
+    // Duplicate swizzle write v.xx = vec2(1.0) must fail
+    mut prog3 := ast.Program::empty()
+    t_vec3_3 := mk_named_ty(&mut prog3, "vec3")
+    f1_3 := mk_float(&mut prog3, 1.0)
+    v_init := mk_call(&mut prog3, "vec3", [f1_3])
+    mut st_v := ast.Stmt::empty(.VarDecl, tok.Span::zero())
+    st_v.name = "v"
+    st_v.is_mut = true
+    st_v.type_expr = t_vec3_3
+    st_v.expr = v_init
+    st_v_id := prog3.add_stmt(move st_v)
+
+    v_id3 := mk_ident(&mut prog3, "v")
+    mut v_xx := ast.Expr::empty(.Member, tok.Span::zero())
+    v_xx.lhs = v_id3
+    v_xx.name = "xx"
+    v_xx_id := prog3.add_expr(move v_xx)
+    f2_3 := mk_float(&mut prog3, 2.0)
+    rhs_v2 := mk_call(&mut prog3, "vec2", [f2_3])
+    mut st_sw_asgn := ast.Stmt::empty(.Assign, tok.Span::zero())
+    st_sw_asgn.target_expr = v_xx_id
+    st_sw_asgn.assign_op = .Assign
+    st_sw_asgn.expr = rhs_v2
+    st_sw_asgn_id := prog3.add_stmt(move st_sw_asgn)
+
+    mut b3 := ast.Stmt::empty(.Block, tok.Span::zero())
+    b3.stmts.push(st_v_id)
+    b3.stmts.push(st_sw_asgn_id)
+    b3_id := prog3.add_stmt(move b3)
+    prog3.funcs.push(ast.FuncDecl {
+        name: "bad_swizzle",
+        is_entry: false,
+        stage: .Compute,
+        workgroup_x: 1,
+        workgroup_y: 1,
+        workgroup_z: 1,
+        params: [],
+        ret_type: ast.INVALID_ID,
+        ret_io: ast.IoAttr::empty(),
+        body: b3_id,
+        span: tok.Span::zero(),
+    })
+    match check(&prog3) {
+        .Ok(_) => assert(false, "expected error for duplicate swizzle assignment"),
+        .Err(_) => assert(true),
+    }
+
+    // break outside loop must fail
+    mut prog4 := ast.Program::empty()
+    brk_id := prog4.add_stmt(ast.Stmt::empty(.Break, tok.Span::zero()))
+    mut b4 := ast.Stmt::empty(.Block, tok.Span::zero())
+    b4.stmts.push(brk_id)
+    b4_id := prog4.add_stmt(move b4)
+    prog4.funcs.push(ast.FuncDecl {
+        name: "bad_break",
+        is_entry: false,
+        stage: .Compute,
+        workgroup_x: 1,
+        workgroup_y: 1,
+        workgroup_z: 1,
+        params: [],
+        ret_type: ast.INVALID_ID,
+        ret_io: ast.IoAttr::empty(),
+        body: b4_id,
+        span: tok.Span::zero(),
+    })
+    match check(&prog4) {
+        .Ok(_) => assert(false, "expected error for break outside loop"),
+        .Err(_) => assert(true),
+    }
+}
+
+@test
+fn test_matrices_textures_and_forward_calls() {
+    mut prog := ast.Program::empty()
+    t_tex := mk_named_ty(&mut prog, "texture2d")
+    t_samp := mk_named_ty(&mut prog, "sampler")
+    t_stex := mk_named_ty(&mut prog, "storage_tex2d")
+    t_mat2 := mk_named_ty(&mut prog, "mat2")
+    t_vec2 := mk_named_ty(&mut prog, "vec2")
+    t_vec4 := mk_named_ty(&mut prog, "vec4")
+    t_uvec3 := mk_named_ty(&mut prog, "uvec3")
+    t_f32 := mk_named_ty(&mut prog, "f32")
+    t_rta_f32 := prog.add_type_expr(ast.TypeExpr {
+        kind: .RuntimeArray,
+        name: "",
+        elem: t_f32,
+        array_len: 0,
+        span: tok.Span::zero(),
+    })
+
+    prog.globals.push(ast.GlobalVarDecl { name: "tex", storage: .Texture, set: 0, binding: 0, type_expr: t_tex, span: tok.Span::zero() })
+    prog.globals.push(ast.GlobalVarDecl { name: "samp", storage: .Sampler, set: 0, binding: 1, type_expr: t_samp, span: tok.Span::zero() })
+    prog.globals.push(ast.GlobalVarDecl { name: "out_img", storage: .StorageTexWrite, set: 0, binding: 2, type_expr: t_stex, span: tok.Span::zero() })
+    prog.globals.push(ast.GlobalVarDecl { name: "buf", storage: .StorageRead, set: 0, binding: 3, type_expr: t_rta_f32, span: tok.Span::zero() })
+
+    // Entry function calls `shade` BEFORE `shade` is declared!
+    out_img_ref1 := mk_ident(&mut prog, "out_img")
+    sz_call := mk_call(&mut prog, "tex_size", [out_img_ref1])
+    sz_f := mk_call(&mut prog, "vec2", [sz_call])
+    mut st_sz := ast.Stmt::empty(.VarDecl, tok.Span::zero())
+    st_sz.name = "sz"
+    st_sz.expr = sz_f
+    st_sz_id := prog.add_stmt(move st_sz)
+
+    m00 := mk_float(&mut prog, 1.0)
+    m01 := mk_float(&mut prog, 0.0)
+    m10 := mk_float(&mut prog, 0.0)
+    m11 := mk_float(&mut prog, 1.0)
+    m_call := mk_call(&mut prog, "mat2", [m00, m01, m10, m11])
+    mut st_m := ast.Stmt::empty(.VarDecl, tok.Span::zero())
+    st_m.name = "m"
+    st_m.type_expr = t_mat2
+    st_m.expr = m_call
+    st_m_id := prog.add_stmt(move st_m)
+
+    gid_ref1 := mk_ident(&mut prog, "gid")
+    mut gid_xy := ast.Expr::empty(.Member, tok.Span::zero())
+    gid_xy.lhs = gid_ref1
+    gid_xy.name = "xy"
+    gid_xy_id := prog.add_expr(move gid_xy)
+    f_xy := mk_call(&mut prog, "vec2", [gid_xy_id])
+    m_ref := mk_ident(&mut prog, "m")
+    mut m_mul := ast.Expr::empty(.Binary, tok.Span::zero())
+    m_mul.bin_op = .Mul
+    m_mul.lhs = m_ref
+    m_mul.rhs = f_xy
+    m_mul_id := prog.add_expr(move m_mul)
+    sz_ref := mk_ident(&mut prog, "sz")
+    mut uv_div := ast.Expr::empty(.Binary, tok.Span::zero())
+    uv_div.bin_op = .Div
+    uv_div.lhs = m_mul_id
+    uv_div.rhs = sz_ref
+    uv_div_id := prog.add_expr(move uv_div)
+    mut st_uv := ast.Stmt::empty(.VarDecl, tok.Span::zero())
+    st_uv.name = "uv"
+    st_uv.expr = uv_div_id
+    st_uv_id := prog.add_stmt(move st_uv)
+
+    uv_ref1 := mk_ident(&mut prog, "uv")
+    c_call := mk_call(&mut prog, "shade", [uv_ref1])
+    mut st_c := ast.Stmt::empty(.VarDecl, tok.Span::zero())
+    st_c.name = "c"
+    st_c.expr = c_call
+    st_c_id := prog.add_stmt(move st_c)
+
+    buf_ref := mk_ident(&mut prog, "buf")
+    alen_call := mk_call(&mut prog, "array_len", [buf_ref])
+    mut st_n := ast.Stmt::empty(.VarDecl, tok.Span::zero())
+    st_n.name = "n"
+    st_n.expr = alen_call
+    st_n_id := prog.add_stmt(move st_n)
+
+    gid_ref2 := mk_ident(&mut prog, "gid")
+    mut gid_xy2 := ast.Expr::empty(.Member, tok.Span::zero())
+    gid_xy2.lhs = gid_ref2
+    gid_xy2.name = "xy"
+    gid_xy2_id := prog.add_expr(move gid_xy2)
+    coord := mk_call(&mut prog, "ivec2", [gid_xy2_id])
+    out_img_ref2 := mk_ident(&mut prog, "out_img")
+    c_ref := mk_ident(&mut prog, "c")
+    store_call := mk_call(&mut prog, "tex_store", [out_img_ref2, coord, c_ref])
+    mut st_store := ast.Stmt::empty(.ExprStmt, tok.Span::zero())
+    st_store.expr = store_call
+    st_store_id := prog.add_stmt(move st_store)
+
+    mut main_blk := ast.Stmt::empty(.Block, tok.Span::zero())
+    main_blk.stmts.push(st_sz_id)
+    main_blk.stmts.push(st_m_id)
+    main_blk.stmts.push(st_uv_id)
+    main_blk.stmts.push(st_c_id)
+    main_blk.stmts.push(st_n_id)
+    main_blk.stmts.push(st_store_id)
+    main_blk_id := prog.add_stmt(move main_blk)
+
+    mut main_params: []ast.ParamDecl = []
+    main_params.push(ast.ParamDecl {
+        name: "gid",
+        type_expr: t_uvec3,
+        io: ast.IoAttr { has_location: false, location: 0, builtin: .GlobalInvocationId, flat: false },
+        span: tok.Span::zero(),
+    })
+
+    prog.funcs.push(ast.FuncDecl {
+        name: "main",
+        is_entry: true,
+        stage: .Compute,
+        workgroup_x: 8,
+        workgroup_y: 8,
+        workgroup_z: 1,
+        params: move main_params,
+        ret_type: ast.INVALID_ID,
+        ret_io: ast.IoAttr::empty(),
+        body: main_blk_id,
+        span: tok.Span::zero(),
+    })
+
+    // fn shade(uv: vec2) -> vec4 { return sample_lod(tex, samp, uv, 0); }
+    tex_ref := mk_ident(&mut prog, "tex")
+    samp_ref := mk_ident(&mut prog, "samp")
+    uv_ref2 := mk_ident(&mut prog, "uv")
+    lod0 := mk_int(&mut prog, 0, false)
+    samp_call := mk_call(&mut prog, "sample_lod", [tex_ref, samp_ref, uv_ref2, lod0])
+    mut st_ret := ast.Stmt::empty(.Return, tok.Span::zero())
+    st_ret.expr = samp_call
+    st_ret_id := prog.add_stmt(move st_ret)
+    mut shade_blk := ast.Stmt::empty(.Block, tok.Span::zero())
+    shade_blk.stmts.push(st_ret_id)
+    shade_blk_id := prog.add_stmt(move shade_blk)
+
+    mut shade_params: []ast.ParamDecl = []
+    shade_params.push(ast.ParamDecl { name: "uv", type_expr: t_vec2, io: ast.IoAttr::empty(), span: tok.Span::zero() })
+    prog.funcs.push(ast.FuncDecl {
+        name: "shade",
+        is_entry: false,
+        stage: .Compute,
+        workgroup_x: 1,
+        workgroup_y: 1,
+        workgroup_z: 1,
+        params: move shade_params,
+        ret_type: t_vec4,
+        ret_io: ast.IoAttr::empty(),
+        body: shade_blk_id,
+        span: tok.Span::zero(),
+    })
+
+    match check(&prog) {
+        .Ok(m) => {
+            assert(m.funcs.len == 2)
+            mf := &m.funcs[0]
+            assert(mf.is_entry && mf.workgroup_x == 8 && mf.workgroup_y == 8)
+            // Verify mat2(4 scalars) grouped into 2 vec2 columns
+            mb := &m.stmts[mf.body]
+            m_init := &m.stmts[mb.stmts[1]]
+            m_expr := &m.exprs[m_init.expr]
+            assert(m_expr.kind == .Construct && m_expr.ty == ir.TY_MAT2)
+            assert(m_expr.args.len == 2)
+            assert(m.exprs[m_expr.args[0]].ty == ir.TY_VEC2)
+            // Verify forward call resolved to func_id == 1 with TY_VEC4
+            c_init := &m.stmts[mb.stmts[3]]
+            c_expr := &m.exprs[c_init.expr]
+            assert(c_expr.kind == .CallUser && c_expr.func_id == 1 && c_expr.ty == ir.TY_VEC4)
+            // Verify array_len returned TY_U32
+            n_init := &m.stmts[mb.stmts[4]]
+            assert(m.exprs[n_init.expr].ty == ir.TY_U32)
+        },
+        .Err(msg) => assert(false, f"unexpected error: {msg}"),
+    }
+}

@@ -1,0 +1,444 @@
+// Lexer for the Prisma Shading Language (.prisma).
+
+import std.bytes as bytes
+import .token as tok
+
+struct Lexer {
+    bs: []u8,
+    pos: i32,
+    line: i32,
+    col: i32,
+}
+
+impl Lexer {
+    fn new(src: string) -> Self {
+        raw := src.as_str().as_bytes()
+        mut copy: []u8 = []
+        mut i := 0
+        while i < raw.len {
+            copy.push(raw[i])
+            i += 1
+        }
+        Self {
+            bs: move copy,
+            pos: 0,
+            line: 1,
+            col: 1,
+        }
+    }
+
+    fn is_eof(&self) -> bool {
+        self.pos >= i32(self.bs.len)
+    }
+
+    fn peek(&self) -> u8 {
+        if self.pos >= i32(self.bs.len) {
+            return 0
+        }
+        self.bs[self.pos]
+    }
+
+    fn peek_at(&self, offset: i32) -> u8 {
+        idx := self.pos + offset
+        if idx < 0 || idx >= i32(self.bs.len) {
+            return 0
+        }
+        self.bs[idx]
+    }
+
+    fn advance(&mut self) {
+        if self.pos >= i32(self.bs.len) {
+            return
+        }
+        ch := self.bs[self.pos]
+        self.pos += 1
+        if ch == b'\n' {
+            self.line += 1
+            self.col = 1
+        } else {
+            self.col += 1
+        }
+    }
+
+    fn slice_text(&self, start: i32, end: i32) -> string {
+        mut buf: []u8 = []
+        mut i := start
+        while i < end {
+            buf.push(self.bs[i])
+            i += 1
+        }
+        bytes.decode(&buf).unwrap_or_default()
+    }
+
+    fn skip_whitespace_and_comments(&mut self) -> Result<(), string> {
+        while !self.is_eof() {
+            ch := self.peek()
+            if ch == b' ' || ch == b'\t' || ch == b'\r' || ch == b'\n' {
+                self.advance()
+            } else if ch == b'/' && self.peek_at(1) == b'/' {
+                // Line comment
+                self.advance()
+                self.advance()
+                while !self.is_eof() && self.peek() != b'\n' {
+                    self.advance()
+                }
+            } else if ch == b'/' && self.peek_at(1) == b'*' {
+                // Block comment
+                start_line := self.line
+                start_col := self.col
+                self.advance()
+                self.advance()
+                mut closed := false
+                while !self.is_eof() {
+                    if self.peek() == b'*' && self.peek_at(1) == b'/' {
+                        self.advance()
+                        self.advance()
+                        closed = true
+                        break
+                    }
+                    self.advance()
+                }
+                if !closed {
+                    return .Err(f"{start_line}:{start_col}: unterminated block comment")
+                }
+            } else {
+                break
+            }
+        }
+        .Ok(())
+    }
+
+    fn lex_ident(&mut self, start: i32, line: i32, col: i32) -> tok.Token {
+        while !self.is_eof() && is_ident_continue(self.peek()) {
+            self.advance()
+        }
+        end := self.pos
+        text := self.slice_text(start, end)
+        kind := keyword_or_ident(&text)
+        tok.Token {
+            kind: kind,
+            text: text,
+            span: tok.Span { start: start, end: end, line: line, col: col },
+        }
+    }
+
+    fn lex_number(&mut self, start: i32, line: i32, col: i32) -> Result<tok.Token, string> {
+        // Hex integer literal: 0x... or 0X...
+        if self.peek() == b'0' && (self.peek_at(1) == b'x' || self.peek_at(1) == b'X') {
+            self.advance()
+            self.advance()
+            mut hex_digits := 0
+            while !self.is_eof() && is_hex_digit(self.peek()) {
+                self.advance()
+                hex_digits += 1
+            }
+            if hex_digits == 0 {
+                return .Err(f"{line}:{col}: invalid hex integer literal")
+            }
+            if !self.is_eof() && (self.peek() == b'u' || self.peek() == b'U') {
+                self.advance()
+            }
+            end := self.pos
+            text := self.slice_text(start, end)
+            res := tok.Token {
+                kind: .IntLit,
+                text: text,
+                span: tok.Span { start: start, end: end, line: line, col: col },
+            }
+            return .Ok(move res)
+        }
+
+        mut is_float := false
+
+        // Leading dot float (e.g. .5)
+        if self.peek() == b'.' {
+            is_float = true
+            self.advance()
+            while !self.is_eof() && is_digit(self.peek()) {
+                self.advance()
+            }
+        } else {
+            // Integer digits
+            while !self.is_eof() && is_digit(self.peek()) {
+                self.advance()
+            }
+            // Fractional part: '.' followed by digit or non-ident (allows 1.0, 1., 1.f, 1.e2)
+            if !self.is_eof() && self.peek() == b'.' {
+                next := self.peek_at(1)
+                if is_digit(next) || next == b'f' || next == b'F' ||
+                    next == b'e' || next == b'E' || !is_ident_start(next) {
+                    if next != b'.' {
+                        is_float = true
+                        self.advance()
+                        while !self.is_eof() && is_digit(self.peek()) {
+                            self.advance()
+                        }
+                    }
+                }
+            }
+        }
+
+        // Exponent part: e[+-]?digits or E[+-]?digits
+        if !self.is_eof() && (self.peek() == b'e' || self.peek() == b'E') {
+            is_float = true
+            self.advance()
+            if !self.is_eof() && (self.peek() == b'+' || self.peek() == b'-') {
+                self.advance()
+            }
+            mut exp_digits := 0
+            while !self.is_eof() && is_digit(self.peek()) {
+                self.advance()
+                exp_digits += 1
+            }
+            if exp_digits == 0 {
+                return .Err(f"{line}:{col}: invalid float literal exponent")
+            }
+        }
+
+        // Optional suffix
+        if !self.is_eof() {
+            suf := self.peek()
+            if suf == b'f' || suf == b'F' {
+                is_float = true
+                self.advance()
+            } else if !is_float && (suf == b'u' || suf == b'U') {
+                self.advance()
+            }
+        }
+
+        end := self.pos
+        text := self.slice_text(start, end)
+        kind := if is_float { tok.TokenKind.FloatLit } else { tok.TokenKind.IntLit }
+        res := tok.Token {
+            kind: kind,
+            text: text,
+            span: tok.Span { start: start, end: end, line: line, col: col },
+        }
+        .Ok(move res)
+    }
+
+    fn next_token(&mut self) -> Result<tok.Token, string> {
+        self.skip_whitespace_and_comments()?
+
+        start := self.pos
+        line := self.line
+        col := self.col
+
+        if self.is_eof() {
+            eof_tok := tok.Token {
+                kind: .Eof,
+                text: "",
+                span: tok.Span { start: start, end: start, line: line, col: col },
+            }
+            return .Ok(move eof_tok)
+        }
+
+        ch := self.peek()
+
+        if is_ident_start(ch) {
+            t := self.lex_ident(start, line, col)
+            return .Ok(move t)
+        }
+
+        if is_digit(ch) || (ch == b'.' && is_digit(self.peek_at(1))) {
+            return self.lex_number(start, line, col)
+        }
+
+        // Two-character operators first
+        next := self.peek_at(1)
+        if ch == b'-' && next == b'>' {
+            self.advance()
+            self.advance()
+            t := make_tok(.Arrow, "->", start, self.pos, line, col)
+            return .Ok(move t)
+        }
+        if ch == b'+' && next == b'=' {
+            self.advance()
+            self.advance()
+            t := make_tok(.PlusEq, "+=", start, self.pos, line, col)
+            return .Ok(move t)
+        }
+        if ch == b'-' && next == b'=' {
+            self.advance()
+            self.advance()
+            t := make_tok(.MinusEq, "-=", start, self.pos, line, col)
+            return .Ok(move t)
+        }
+        if ch == b'*' && next == b'=' {
+            self.advance()
+            self.advance()
+            t := make_tok(.StarEq, "*=", start, self.pos, line, col)
+            return .Ok(move t)
+        }
+        if ch == b'/' && next == b'=' {
+            self.advance()
+            self.advance()
+            t := make_tok(.SlashEq, "/=", start, self.pos, line, col)
+            return .Ok(move t)
+        }
+        if ch == b'=' && next == b'=' {
+            self.advance()
+            self.advance()
+            t := make_tok(.EqEq, "==", start, self.pos, line, col)
+            return .Ok(move t)
+        }
+        if ch == b'!' && next == b'=' {
+            self.advance()
+            self.advance()
+            t := make_tok(.NotEq, "!=", start, self.pos, line, col)
+            return .Ok(move t)
+        }
+        if ch == b'<' && next == b'=' {
+            self.advance()
+            self.advance()
+            t := make_tok(.LtEq, "<=", start, self.pos, line, col)
+            return .Ok(move t)
+        }
+        if ch == b'>' && next == b'=' {
+            self.advance()
+            self.advance()
+            t := make_tok(.GtEq, ">=", start, self.pos, line, col)
+            return .Ok(move t)
+        }
+        if ch == b'&' && next == b'&' {
+            self.advance()
+            self.advance()
+            t := make_tok(.AndAnd, "&&", start, self.pos, line, col)
+            return .Ok(move t)
+        }
+        if ch == b'|' && next == b'|' {
+            self.advance()
+            self.advance()
+            t := make_tok(.OrOr, "||", start, self.pos, line, col)
+            return .Ok(move t)
+        }
+        if ch == b'<' && next == b'<' {
+            self.advance()
+            self.advance()
+            t := make_tok(.Shl, "<<", start, self.pos, line, col)
+            return .Ok(move t)
+        }
+        if ch == b'>' && next == b'>' {
+            self.advance()
+            self.advance()
+            t := make_tok(.Shr, ">>", start, self.pos, line, col)
+            return .Ok(move t)
+        }
+
+        // Single-character punctuation & operators
+        self.advance()
+        if ch == b'@' { t := make_tok(.At, "@", start, self.pos, line, col); return .Ok(move t) }
+        if ch == b'(' { t := make_tok(.LParen, "(", start, self.pos, line, col); return .Ok(move t) }
+        if ch == b')' { t := make_tok(.RParen, ")", start, self.pos, line, col); return .Ok(move t) }
+        if ch == b'{' { t := make_tok(.LBrace, "{", start, self.pos, line, col); return .Ok(move t) }
+        if ch == b'}' { t := make_tok(.RBrace, "}", start, self.pos, line, col); return .Ok(move t) }
+        if ch == b'[' { t := make_tok(.LBracket, "[", start, self.pos, line, col); return .Ok(move t) }
+        if ch == b']' { t := make_tok(.RBracket, "]", start, self.pos, line, col); return .Ok(move t) }
+        if ch == b',' { t := make_tok(.Comma, ",", start, self.pos, line, col); return .Ok(move t) }
+        if ch == b'.' { t := make_tok(.Dot, ".", start, self.pos, line, col); return .Ok(move t) }
+        if ch == b':' { t := make_tok(.Colon, ":", start, self.pos, line, col); return .Ok(move t) }
+        if ch == b';' { t := make_tok(.Semicolon, ";", start, self.pos, line, col); return .Ok(move t) }
+        if ch == b'+' { t := make_tok(.Plus, "+", start, self.pos, line, col); return .Ok(move t) }
+        if ch == b'-' { t := make_tok(.Minus, "-", start, self.pos, line, col); return .Ok(move t) }
+        if ch == b'*' { t := make_tok(.Star, "*", start, self.pos, line, col); return .Ok(move t) }
+        if ch == b'/' { t := make_tok(.Slash, "/", start, self.pos, line, col); return .Ok(move t) }
+        if ch == b'%' { t := make_tok(.Percent, "%", start, self.pos, line, col); return .Ok(move t) }
+        if ch == b'=' { t := make_tok(.Eq, "=", start, self.pos, line, col); return .Ok(move t) }
+        if ch == b'<' { t := make_tok(.Lt, "<", start, self.pos, line, col); return .Ok(move t) }
+        if ch == b'>' { t := make_tok(.Gt, ">", start, self.pos, line, col); return .Ok(move t) }
+        if ch == b'!' { t := make_tok(.Bang, "!", start, self.pos, line, col); return .Ok(move t) }
+        if ch == b'&' { t := make_tok(.Amp, "&", start, self.pos, line, col); return .Ok(move t) }
+        if ch == b'|' { t := make_tok(.Pipe, "|", start, self.pos, line, col); return .Ok(move t) }
+        if ch == b'^' { t := make_tok(.Caret, "^", start, self.pos, line, col); return .Ok(move t) }
+        if ch == b'~' { t := make_tok(.Tilde, "~", start, self.pos, line, col); return .Ok(move t) }
+
+        bad := self.slice_text(start, self.pos)
+        .Err(f"{line}:{col}: unexpected character '{bad}'")
+    }
+}
+
+fn make_tok(kind: tok.TokenKind, text: string, start: i32, end: i32, line: i32, col: i32) -> tok.Token {
+    tok.Token {
+        kind: kind,
+        text: text.clone(),
+        span: tok.Span { start: start, end: end, line: line, col: col },
+    }
+}
+
+fn is_ident_start(ch: u8) -> bool {
+    (ch >= b'a' && ch <= b'z') || (ch >= b'A' && ch <= b'Z') || ch == b'_'
+}
+
+fn is_ident_continue(ch: u8) -> bool {
+    is_ident_start(ch) || is_digit(ch)
+}
+
+fn is_digit(ch: u8) -> bool {
+    ch >= b'0' && ch <= b'9'
+}
+
+fn is_hex_digit(ch: u8) -> bool {
+    (ch >= b'0' && ch <= b'9') || (ch >= b'a' && ch <= b'f') || (ch >= b'A' && ch <= b'F')
+}
+
+fn keyword_or_ident(text: &string) -> tok.TokenKind {
+    s := text.as_str()
+    if s == "struct" { return .KwStruct }
+    if s == "fn" { return .KwFn }
+    if s == "const" { return .KwConst }
+    if s == "let" { return .KwLet }
+    if s == "var" { return .KwVar }
+    if s == "if" { return .KwIf }
+    if s == "else" { return .KwElse }
+    if s == "while" { return .KwWhile }
+    if s == "for" { return .KwFor }
+    if s == "return" { return .KwReturn }
+    if s == "break" { return .KwBreak }
+    if s == "continue" { return .KwContinue }
+    if s == "discard" { return .KwDiscard }
+    if s == "true" { return .KwTrue }
+    if s == "false" { return .KwFalse }
+    .Ident
+}
+
+pub fn tokenize(src: string) -> Result<[]tok.Token, string> {
+    mut lex := Lexer::new(src)
+    mut out: []tok.Token = []
+    while true {
+        t := lex.next_token()?
+        is_eof := t.kind == .Eof
+        out.push(move t)
+        if is_eof {
+            break
+        }
+    }
+    .Ok(move out)
+}
+
+@test
+fn test_lexer_basic() {
+    src := "// line comment\n@vertex fn vs(/* block */ x: f32) -> vec4 {\n    let a = 42u + 0xFFu + 1.5e-2 + 2.0f\n    return vec4(a)\n}\n"
+    toks := match tokenize(src) {
+        .Ok(ts) => ts,
+        .Err(e) => {
+            assert(false, f"tokenize failed: {e}")
+            return
+        },
+    }
+    assert(toks.len > 15)
+    assert(toks[0].kind == .At)
+    assert(toks[0].span.line == 2)
+    assert(toks[0].span.col == 1)
+    assert(toks[1].kind == .Ident && toks[1].text == "vertex")
+    assert(toks[2].kind == .KwFn)
+    assert(toks[toks.len - 1].kind == .Eof)
+}
+
+@test
+fn test_lexer_errors() {
+    bad_comment := tokenize("fn foo() /* unterminated")
+    assert(bad_comment.is_err())
+
+    bad_char := tokenize("let x = $")
+    assert(bad_char.is_err())
+}

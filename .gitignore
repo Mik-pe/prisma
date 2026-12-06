@@ -1,0 +1,6 @@
+build/
+cli/build/
+.DS_Store
+*.spv
+*.air
+*.metallib

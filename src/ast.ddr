@@ -1,0 +1,311 @@
+// Arena-based Abstract Syntax Tree for the Prisma Shading Language (.prisma).
+// Uses integer IDs (ExprId, StmtId, TypeExprId) to avoid recursive value types.
+
+import .token as tok
+
+pub type ExprId = i32
+pub type StmtId = i32
+pub type TypeExprId = i32
+
+pub const INVALID_ID: i32 = -1
+
+@derive(Eq, Hash, Display)
+pub enum Stage {
+    Vertex,
+    Fragment,
+    Compute,
+}
+
+@derive(Eq, Hash, Display)
+pub enum StorageClass {
+    Push,
+    Uniform,
+    StorageRead,
+    StorageReadWrite,
+    Texture,
+    Sampler,
+    StorageTexRead,
+    StorageTexWrite,
+    StorageTexReadWrite,
+}
+
+@derive(Eq, Hash, Display)
+pub enum BuiltinKind {
+    None,
+    Position,
+    VertexIndex,
+    InstanceIndex,
+    FragCoord,
+    FrontFacing,
+    GlobalInvocationId,
+    LocalInvocationId,
+    WorkgroupId,
+    NumWorkgroups,
+}
+
+@derive(Eq, Hash, Display)
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Eq,
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    LogAnd,
+    LogOr,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+}
+
+@derive(Eq, Hash, Display)
+pub enum UnaryOp {
+    Neg,
+    Not,
+    BitNot,
+}
+
+@derive(Eq, Hash, Display)
+pub enum AssignOp {
+    Assign,
+    AddAssign,
+    SubAssign,
+    MulAssign,
+    DivAssign,
+}
+
+pub struct IoAttr {
+    has_location: bool,
+    location: i32,
+    builtin: BuiltinKind,
+    flat: bool,
+}
+
+impl IoAttr {
+    pub fn empty() -> Self {
+        Self {
+            has_location: false,
+            location: 0,
+            builtin: .None,
+            flat: false,
+        }
+    }
+}
+
+// Type expressions stored in Program.type_exprs
+@derive(Eq, Hash, Display)
+pub enum TypeExprKind {
+    Named,        // name = "f32" | "vec4" | "MyStruct" | ...
+    FixedArray,   // elem = TypeExprId, array_len = N
+    RuntimeArray, // elem = TypeExprId
+}
+
+pub struct TypeExpr {
+    kind: TypeExprKind,
+    name: string,
+    elem: TypeExprId,
+    array_len: i32,
+    span: tok.Span,
+}
+
+// Expressions stored in Program.exprs
+@derive(Eq, Hash, Display)
+pub enum ExprKind {
+    IntLit,     // int_val, is_unsigned (true if suffixed with 'u')
+    FloatLit,   // float_val
+    BoolLit,    // bool_val
+    Ident,      // name
+    Unary,      // unary_op, lhs
+    Binary,     // bin_op, lhs, rhs
+    Call,       // name, args
+    Member,     // lhs, name (field access or vector swizzle)
+    Index,      // lhs, rhs (base[index])
+    Ternary,    // lhs (cond), rhs (then_expr), extra (else_expr)
+}
+
+pub struct Expr {
+    kind: ExprKind,
+    span: tok.Span,
+    int_val: i64,
+    is_unsigned: bool,
+    float_val: f64,
+    bool_val: bool,
+    name: string,
+    unary_op: UnaryOp,
+    bin_op: BinaryOp,
+    lhs: ExprId,
+    rhs: ExprId,
+    extra: ExprId,
+    args: []ExprId,
+}
+
+impl Expr {
+    pub fn empty(kind: ExprKind, span: tok.Span) -> Self {
+        Self {
+            kind: kind,
+            span: span,
+            int_val: 0,
+            is_unsigned: false,
+            float_val: 0.0,
+            bool_val: false,
+            name: "",
+            unary_op: .Neg,
+            bin_op: .Add,
+            lhs: INVALID_ID,
+            rhs: INVALID_ID,
+            extra: INVALID_ID,
+            args: [],
+        }
+    }
+}
+
+// Statements stored in Program.stmts
+@derive(Eq, Hash, Display)
+pub enum StmtKind {
+    Block,      // stmts
+    VarDecl,    // name, is_mut, type_expr (or INVALID_ID), init_expr (or INVALID_ID)
+    Assign,     // target_expr, assign_op, value_expr
+    ExprStmt,   // expr
+    If,         // cond_expr, then_stmt, else_stmt (or INVALID_ID)
+    While,      // cond_expr, body_stmt
+    For,        // init_stmt (or INVALID_ID), cond_expr (or INVALID_ID), step_stmt (or INVALID_ID), body_stmt
+    Return,     // expr (or INVALID_ID)
+    Break,
+    Continue,
+    Discard,
+}
+
+pub struct Stmt {
+    kind: StmtKind,
+    span: tok.Span,
+    name: string,
+    is_mut: bool,
+    type_expr: TypeExprId,
+    expr: ExprId,
+    target_expr: ExprId,
+    assign_op: AssignOp,
+    stmts: []StmtId,
+    init_stmt: StmtId,
+    step_stmt: StmtId,
+    then_stmt: StmtId,
+    else_stmt: StmtId,
+}
+
+impl Stmt {
+    pub fn empty(kind: StmtKind, span: tok.Span) -> Self {
+        Self {
+            kind: kind,
+            span: span,
+            name: "",
+            is_mut: false,
+            type_expr: INVALID_ID,
+            expr: INVALID_ID,
+            target_expr: INVALID_ID,
+            assign_op: .Assign,
+            stmts: [],
+            init_stmt: INVALID_ID,
+            step_stmt: INVALID_ID,
+            then_stmt: INVALID_ID,
+            else_stmt: INVALID_ID,
+        }
+    }
+}
+
+pub struct StructFieldDecl {
+    name: string,
+    type_expr: TypeExprId,
+    io: IoAttr,
+    span: tok.Span,
+}
+
+pub struct StructDecl {
+    name: string,
+    fields: []StructFieldDecl,
+    span: tok.Span,
+}
+
+pub struct ConstDecl {
+    name: string,
+    type_expr: TypeExprId,
+    value: ExprId,
+    span: tok.Span,
+}
+
+pub struct GlobalVarDecl {
+    name: string,
+    storage: StorageClass,
+    set: i32,
+    binding: i32,
+    type_expr: TypeExprId,
+    span: tok.Span,
+}
+
+pub struct ParamDecl {
+    name: string,
+    type_expr: TypeExprId,
+    io: IoAttr,
+    span: tok.Span,
+}
+
+pub struct FuncDecl {
+    name: string,
+    is_entry: bool,
+    stage: Stage,
+    workgroup_x: i32,
+    workgroup_y: i32,
+    workgroup_z: i32,
+    params: []ParamDecl,
+    ret_type: TypeExprId, // INVALID_ID means void
+    ret_io: IoAttr,
+    body: StmtId,
+    span: tok.Span,
+}
+
+pub struct Program {
+    type_exprs: []TypeExpr,
+    exprs: []Expr,
+    stmts: []Stmt,
+    structs: []StructDecl,
+    consts: []ConstDecl,
+    globals: []GlobalVarDecl,
+    funcs: []FuncDecl,
+}
+
+impl Program {
+    pub fn empty() -> Self {
+        Self {
+            type_exprs: [],
+            exprs: [],
+            stmts: [],
+            structs: [],
+            consts: [],
+            globals: [],
+            funcs: [],
+        }
+    }
+
+    pub fn add_type_expr(&mut self, move te: TypeExpr) -> TypeExprId {
+        id := i32(self.type_exprs.len)
+        self.type_exprs.push(move te)
+        id
+    }
+
+    pub fn add_expr(&mut self, move e: Expr) -> ExprId {
+        id := i32(self.exprs.len)
+        self.exprs.push(move e)
+        id
+    }
+
+    pub fn add_stmt(&mut self, move s: Stmt) -> StmtId {
+        id := i32(self.stmts.len)
+        self.stmts.push(move s)
+        id
+    }
+}

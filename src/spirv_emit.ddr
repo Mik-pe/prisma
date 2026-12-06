@@ -1,0 +1,3218 @@
+// SPIR-V 1.3 Binary Backend for Prisma.
+// Emits validated SPIR-V 1.3 word streams ([]u32) from Prisma Typed IR (ir.Module).
+
+// Zero unsafe — pure safe IEEE-754 bit encoding!
+
+import .ast as ast
+import .ir as ir
+import .spirv_defs as spv
+import .token as tok
+
+const OP_LOGICAL_EQUAL: u32     = 164
+const OP_LOGICAL_NOT_EQUAL: u32 = 165
+
+// Type interning kinds
+const TK_VOID: i32          = 1
+const TK_BOOL: i32          = 2
+const TK_INT: i32           = 3
+const TK_FLOAT: i32         = 4
+const TK_VEC: i32           = 5
+const TK_MAT: i32           = 6
+const TK_ARRAY_PLAIN: i32   = 7
+const TK_ARRAY_LAYOUT: i32  = 8
+const TK_RUNTIME_ARRAY: i32 = 9
+const TK_STRUCT_PLAIN: i32  = 10
+const TK_STRUCT_LAYOUT: i32 = 11
+const TK_STRUCT_BLOCK: i32  = 12
+const TK_WRAP_BLOCK: i32    = 13
+const TK_IMG_2D: i32        = 14
+const TK_SAMPLER: i32       = 15
+const TK_SAMPLED_IMG: i32   = 16
+const TK_PTR: i32           = 17
+
+// Constant interning kinds
+const CK_BOOL_FALSE: i32 = 1
+const CK_BOOL_TRUE: i32  = 2
+const CK_SCALAR: i32     = 3
+const CK_NULL: i32       = 4
+
+// Pure safe IEEE-754 binary32 encoder (exact round-to-nearest-even, handles +/-0, subnormals, Inf, NaN).
+fn f32_to_bits(v: f32) -> u32 {
+    x := f64(v)
+    if x != x { return u32(0x7FC00000) } // canonical quiet NaN
+    mut sign: u32 = 0
+    mut a := x
+    if a < 0.0 || (a == 0.0 && (1.0 / a) < 0.0) {
+        sign = u32(0x80000000)
+        a = -a
+    }
+    if a == 0.0 { return sign }
+    if a > 3.4028234663852886e38 { return sign.bit_or(u32(0x7F800000)) } // +/-Inf
+
+    mut exp: i32 = 0
+    mut m := a
+    while m >= 2.0 {
+        m *= 0.5
+        exp += 1
+    }
+    while m < 1.0 && exp > -126 {
+        m *= 2.0
+        exp -= 1
+    }
+    if exp <= -126 && m < 1.0 {
+        // Subnormal: scaled by 2^23 relative to 2^-126
+        scaled := m * 8388608.0
+        mut mant := u32(scaled)
+        rem := scaled - f64(mant)
+        if rem > 0.5 || (rem == 0.5 && mant.bit_and(1) != 0) { mant += 1 }
+        return sign.bit_or(mant)
+    }
+    scaled := (m - 1.0) * 8388608.0
+    mut mant := u32(scaled)
+    rem := scaled - f64(mant)
+    if rem > 0.5 || (rem == 0.5 && mant.bit_and(1) != 0) {
+        mant += 1
+        if mant >= u32(0x800000) {
+            mant = 0
+            exp += 1
+        }
+    }
+    biased := exp + 127
+    if biased >= 255 { return sign.bit_or(u32(0x7F800000)) }
+    sign.bit_or(u32(biased).shl(23)).bit_or(mant.bit_and(u32(0x7FFFFF)))
+}
+
+fn i32_to_bits(v: i32) -> u32 {
+    if v >= 0 { return u32(v) }
+    // Two's complement in pure safe arithmetic
+    u32(i64(v) + i64(4294967296))
+}
+
+pub fn words_to_bytes(words: &[]u32) -> []u8 {
+    mut out: []u8 = []
+    for i in 0..i32(words.len) {
+        w := words[i]
+        out.push(u8(w.bit_and(0xFF)))
+        out.push(u8(w.shr(8).bit_and(0xFF)))
+        out.push(u8(w.shr(16).bit_and(0xFF)))
+        out.push(u8(w.shr(24).bit_and(0xFF)))
+    }
+    out
+}
+
+fn string_word_count(s: string) -> u32 {
+    u32(i32(s.as_bytes().len) / 4 + 1)
+}
+
+fn push_spv_string(out: &mut []u32, s: string) {
+    bs := s.as_bytes()
+    n := i32(bs.len)
+    mut i := 0
+    while i <= n {
+        b0: u32 = if i < n { u32(bs[i]) } else { 0 }
+        b1: u32 = if i + 1 < n { u32(bs[i + 1]) } else { 0 }
+        b2: u32 = if i + 2 < n { u32(bs[i + 2]) } else { 0 }
+        b3: u32 = if i + 3 < n { u32(bs[i + 3]) } else { 0 }
+        w := b0.bit_or(b1.shl(8)).bit_or(b2.shl(16)).bit_or(b3.shl(24))
+        out.push(w)
+        i = i + 4
+    }
+}
+
+fn append_words(dst: &mut []u32, src: &[]u32) {
+    for i in 0..i32(src.len) {
+        dst.push(src[i])
+    }
+}
+
+struct TypeEntry {
+    kind: i32,
+    a: u32,
+    b: u32,
+    c: u32,
+    spv_id: u32,
+}
+
+struct FuncTypeEntry {
+    ret_spv_id: u32,
+    param_spv_ids: []u32,
+    spv_id: u32,
+}
+
+struct ConstEntry {
+    kind: i32,
+    ty_spv_id: u32,
+    bits: u32,
+    spv_id: u32,
+}
+
+struct LoopTarget {
+    merge_lbl: u32,
+    cont_lbl: u32,
+}
+
+struct LValuePtr {
+    ptr_id: u32,
+    sc: u32,
+    pointee_spv_ty: u32,
+    is_layout: bool,
+}
+
+struct AccessChainRoot {
+    valid: bool,
+    var_id: u32,
+    sc: u32,
+    is_layout: bool,
+    is_block_struct: bool,
+    struct_id: ir.StructId,
+    indices: []u32,
+}
+
+struct EntryInputBind {
+    local_idx: i32,
+    is_struct: bool,
+    struct_spv_ty: u32,
+    single_var_id: u32,
+    single_ty_id: u32,
+    field_var_ids: []u32,
+    field_ty_ids: []u32,
+}
+
+struct Emitter {
+    next_id: u32,
+    ext_glsl_id: u32,
+    uses_image_query: bool,
+    entry_stage: ast.Stage,
+
+    // Module section buffers
+    debug_words: []u32,
+    decor_words: []u32,
+    type_words: []u32,
+    func_words: []u32,
+
+    // Interning tables
+    type_table: []TypeEntry,
+    fn_type_table: []FuncTypeEntry,
+    const_table: []ConstEntry,
+
+    // Per-module mappings (indexed by ir GlobalId / FuncId)
+    global_var_ids: []u32,
+    global_is_wrapped: []bool,
+    func_spv_ids: []u32,
+    func_ty_ids: []u32,
+
+    // Entry point interface
+    entry_interface_ids: []u32,
+    entry_input_binds: []EntryInputBind,
+    entry_out_is_struct: bool,
+    entry_out_single_var: u32,
+    entry_out_vars: []u32,
+    entry_out_field_tys: []u32,
+
+    // Current function emission state
+    in_entry: bool,
+    fn_var_words: []u32,
+    fn_body_words: []u32,
+    local_var_ids: []u32,
+    local_is_opaque: []bool,
+    cur_local_tys: []ir.TypeId,
+    terminated: bool,
+    loop_stack: []LoopTarget,
+
+    // Error state
+    has_error: bool,
+    error_msg: string,
+}
+
+fn is_int_or_ivec(m: &ir.Module, ty: ir.TypeId) -> bool {
+    e := m.scalar_elem(ty)
+    e == ir.TY_I32 || e == ir.TY_U32
+}
+
+fn is_opaque_type(m: &ir.Module, ty: ir.TypeId) -> bool {
+    if ty < 0 || ty >= i32(m.types.len) { return false }
+    k := m.types[ty].kind
+    k == .Texture2D || k == .Sampler || k == .StorageTex2D
+}
+
+fn builtin_to_spv(b: ast.BuiltinKind) -> u32 {
+    match b {
+        .Position => spv.BUILTIN_POSITION,
+        .VertexIndex => spv.BUILTIN_VERTEX_INDEX,
+        .InstanceIndex => spv.BUILTIN_INSTANCE_INDEX,
+        .FragCoord => spv.BUILTIN_FRAG_COORD,
+        .FrontFacing => spv.BUILTIN_FRONT_FACING,
+        .GlobalInvocationId => spv.BUILTIN_GLOBAL_INVOCATION_ID,
+        .LocalInvocationId => spv.BUILTIN_LOCAL_INVOCATION_ID,
+        .WorkgroupId => spv.BUILTIN_WORKGROUP_ID,
+        .NumWorkgroups => spv.BUILTIN_NUM_WORKGROUPS,
+        .None => 0,
+    }
+}
+
+fn storage_to_spv(sc: ast.StorageClass) -> u32 {
+    match sc {
+        .Push => spv.SC_PUSH_CONSTANT,
+        .Uniform => spv.SC_UNIFORM,
+        .StorageRead => spv.SC_STORAGE_BUFFER,
+        .StorageReadWrite => spv.SC_STORAGE_BUFFER,
+        .Texture => spv.SC_UNIFORM_CONSTANT,
+        .Sampler => spv.SC_UNIFORM_CONSTANT,
+        .StorageTexRead => spv.SC_UNIFORM_CONSTANT,
+        .StorageTexWrite => spv.SC_UNIFORM_CONSTANT,
+        .StorageTexReadWrite => spv.SC_UNIFORM_CONSTANT,
+    }
+}
+
+fn is_buffer_storage(sc: ast.StorageClass) -> bool {
+    sc == .Push || sc == .Uniform || sc == .StorageRead || sc == .StorageReadWrite
+}
+
+fn matrix_stride_of(m: &ir.Module, ty: ir.TypeId) -> i32 {
+    if ty < 0 || ty >= i32(m.types.len) { return 0 }
+    t := &m.types[ty]
+    match t.kind {
+        .Matrix => t.stride_bytes,
+        .FixedArray | .RuntimeArray => matrix_stride_of(m, t.elem_ty),
+        _ => 0,
+    }
+}
+
+fn swizzle_comp(e: &ir.IrExpr, idx: i32) -> i32 {
+    if idx == 0 { e.sw0 } else if idx == 1 { e.sw1 } else if idx == 2 { e.sw2 } else { e.sw3 }
+}
+
+impl Emitter {
+    fn new(m: &ir.Module, stage: ast.Stage) -> Self {
+        mut g_ids: []u32 = []
+        mut g_wrap: []bool = []
+        for _ in 0..i32(m.globals.len) {
+            g_ids.push(0)
+            g_wrap.push(false)
+        }
+        mut f_ids: []u32 = []
+        mut f_tys: []u32 = []
+        for _ in 0..i32(m.funcs.len) {
+            f_ids.push(0)
+            f_tys.push(0)
+        }
+        Self {
+            next_id: 2, // ID 1 is reserved for GLSL.std.450 OpExtInstImport
+            ext_glsl_id: 1,
+            uses_image_query: false,
+            entry_stage: stage,
+            debug_words: [],
+            decor_words: [],
+            type_words: [],
+            func_words: [],
+            type_table: [],
+            fn_type_table: [],
+            const_table: [],
+            global_var_ids: g_ids,
+            global_is_wrapped: g_wrap,
+            func_spv_ids: f_ids,
+            func_ty_ids: f_tys,
+            entry_interface_ids: [],
+            entry_input_binds: [],
+            entry_out_is_struct: false,
+            entry_out_single_var: 0,
+            entry_out_vars: [],
+            entry_out_field_tys: [],
+            in_entry: false,
+            fn_var_words: [],
+            fn_body_words: [],
+            local_var_ids: [],
+            local_is_opaque: [],
+            cur_local_tys: [],
+            terminated: false,
+            loop_stack: [],
+            has_error: false,
+            error_msg: "",
+        }
+    }
+
+    fn alloc_id(&mut self) -> u32 {
+        id := self.next_id
+        self.next_id = self.next_id + 1
+        id
+    }
+
+    fn set_error(&mut self, msg: string) {
+        if !self.has_error {
+            self.has_error = true
+            self.error_msg = msg.clone()
+        }
+    }
+
+    // ---- Debug & Decoration Emitters ----
+
+    fn emit_name(&mut self, target: u32, name: string) {
+        if i32(name.as_bytes().len) == 0 { return }
+        wc := 2 + string_word_count(name)
+        self.debug_words.push(spv.encode_op(spv.OP_NAME, wc))
+        self.debug_words.push(target)
+        push_spv_string(&mut self.debug_words, name)
+    }
+
+    fn emit_member_name(&mut self, st_id: u32, member: u32, name: string) {
+        if i32(name.as_bytes().len) == 0 { return }
+        wc := 3 + string_word_count(name)
+        self.debug_words.push(spv.encode_op(spv.OP_MEMBER_NAME, wc))
+        self.debug_words.push(st_id)
+        self.debug_words.push(member)
+        push_spv_string(&mut self.debug_words, name)
+    }
+
+    fn emit_decorate_0(&mut self, target: u32, dec: u32) {
+        self.decor_words.push(spv.encode_op(spv.OP_DECORATE, 3))
+        self.decor_words.push(target)
+        self.decor_words.push(dec)
+    }
+
+    fn emit_decorate_1(&mut self, target: u32, dec: u32, lit: u32) {
+        self.decor_words.push(spv.encode_op(spv.OP_DECORATE, 4))
+        self.decor_words.push(target)
+        self.decor_words.push(dec)
+        self.decor_words.push(lit)
+    }
+
+    fn emit_member_decorate_0(&mut self, st_id: u32, member: u32, dec: u32) {
+        self.decor_words.push(spv.encode_op(spv.OP_MEMBER_DECORATE, 4))
+        self.decor_words.push(st_id)
+        self.decor_words.push(member)
+        self.decor_words.push(dec)
+    }
+
+    fn emit_member_decorate_1(&mut self, st_id: u32, member: u32, dec: u32, lit: u32) {
+        self.decor_words.push(spv.encode_op(spv.OP_MEMBER_DECORATE, 5))
+        self.decor_words.push(st_id)
+        self.decor_words.push(member)
+        self.decor_words.push(dec)
+        self.decor_words.push(lit)
+    }
+
+    fn decorate_io_var(&mut self, m: &ir.Module, var_id: u32, io: &ast.IoAttr, ty: ir.TypeId, is_input: bool) {
+        if io.builtin != .None {
+            mut bi := builtin_to_spv(io.builtin)
+            if io.builtin == .Position && self.entry_stage == .Fragment && is_input {
+                bi = spv.BUILTIN_FRAG_COORD
+            }
+            self.emit_decorate_1(var_id, spv.DEC_BUILTIN, bi)
+            return
+        }
+        if io.has_location {
+            self.emit_decorate_1(var_id, spv.DEC_LOCATION, u32(io.location))
+            // Flat decoration applies on Fragment Input and Vertex Output when flat or integer
+            needs_flat := (self.entry_stage == .Fragment && is_input) ||
+                (self.entry_stage == .Vertex && !is_input)
+            if needs_flat && (io.flat || is_int_or_ivec(m, ty)) {
+                self.emit_decorate_0(var_id, spv.DEC_FLAT)
+            }
+        }
+    }
+
+    // ---- Type Interning ----
+
+    fn find_type(&self, kind: i32, a: u32, b: u32, c: u32) -> u32 {
+        for i in 0..i32(self.type_table.len) {
+            e := &self.type_table[i]
+            if e.kind == kind && e.a == a && e.b == b && e.c == c {
+                return e.spv_id
+            }
+        }
+        0
+    }
+
+    fn record_type(&mut self, kind: i32, a: u32, b: u32, c: u32, spv_id: u32) -> u32 {
+        self.type_table.push(TypeEntry { kind: kind, a: a, b: b, c: c, spv_id: spv_id })
+        spv_id
+    }
+
+    fn emit_void_type(&mut self) -> u32 {
+        found := self.find_type(TK_VOID, 0, 0, 0)
+        if found != 0 { return found }
+        id := self.alloc_id()
+        self.type_words.push(spv.encode_op(spv.OP_TYPE_VOID, 2))
+        self.type_words.push(id)
+        self.record_type(TK_VOID, 0, 0, 0, id)
+    }
+
+    fn emit_bool_type(&mut self) -> u32 {
+        found := self.find_type(TK_BOOL, 0, 0, 0)
+        if found != 0 { return found }
+        id := self.alloc_id()
+        self.type_words.push(spv.encode_op(spv.OP_TYPE_BOOL, 2))
+        self.type_words.push(id)
+        self.record_type(TK_BOOL, 0, 0, 0, id)
+    }
+
+    fn emit_int_type(&mut self, width: u32, signed: u32) -> u32 {
+        found := self.find_type(TK_INT, width, signed, 0)
+        if found != 0 { return found }
+        id := self.alloc_id()
+        self.type_words.push(spv.encode_op(spv.OP_TYPE_INT, 4))
+        self.type_words.push(id)
+        self.type_words.push(width)
+        self.type_words.push(signed)
+        self.record_type(TK_INT, width, signed, 0, id)
+    }
+
+    fn emit_float_type(&mut self, width: u32) -> u32 {
+        found := self.find_type(TK_FLOAT, width, 0, 0)
+        if found != 0 { return found }
+        id := self.alloc_id()
+        self.type_words.push(spv.encode_op(spv.OP_TYPE_FLOAT, 3))
+        self.type_words.push(id)
+        self.type_words.push(width)
+        self.record_type(TK_FLOAT, width, 0, 0, id)
+    }
+
+    fn emit_vec_spv_type(&mut self, elem_spv: u32, count: u32) -> u32 {
+        found := self.find_type(TK_VEC, elem_spv, count, 0)
+        if found != 0 { return found }
+        id := self.alloc_id()
+        self.type_words.push(spv.encode_op(spv.OP_TYPE_VECTOR, 4))
+        self.type_words.push(id)
+        self.type_words.push(elem_spv)
+        self.type_words.push(count)
+        self.record_type(TK_VEC, elem_spv, count, 0, id)
+    }
+
+    fn emit_mat_spv_type(&mut self, col_vec_spv: u32, cols: u32) -> u32 {
+        found := self.find_type(TK_MAT, col_vec_spv, cols, 0)
+        if found != 0 { return found }
+        id := self.alloc_id()
+        self.type_words.push(spv.encode_op(spv.OP_TYPE_MATRIX, 4))
+        self.type_words.push(id)
+        self.type_words.push(col_vec_spv)
+        self.type_words.push(cols)
+        self.record_type(TK_MAT, col_vec_spv, cols, 0, id)
+    }
+
+    fn emit_img2d_type(&mut self, sampled_flag: u32, fmt: u32) -> u32 {
+        found := self.find_type(TK_IMG_2D, sampled_flag, fmt, 0)
+        if found != 0 { return found }
+        f32_ty := self.emit_float_type(32)
+        id := self.alloc_id()
+        self.type_words.push(spv.encode_op(spv.OP_TYPE_IMAGE, 9))
+        self.type_words.push(id)
+        self.type_words.push(f32_ty)
+        self.type_words.push(spv.DIM_2D)
+        self.type_words.push(0) // Depth = 0
+        self.type_words.push(0) // Arrayed = 0
+        self.type_words.push(0) // MS = 0
+        self.type_words.push(sampled_flag)
+        self.type_words.push(fmt)
+        self.record_type(TK_IMG_2D, sampled_flag, fmt, 0, id)
+    }
+
+    fn emit_sampler_type(&mut self) -> u32 {
+        found := self.find_type(TK_SAMPLER, 0, 0, 0)
+        if found != 0 { return found }
+        id := self.alloc_id()
+        self.type_words.push(spv.encode_op(spv.OP_TYPE_SAMPLER, 2))
+        self.type_words.push(id)
+        self.record_type(TK_SAMPLER, 0, 0, 0, id)
+    }
+
+    fn emit_sampled_image_type(&mut self, img_spv: u32) -> u32 {
+        found := self.find_type(TK_SAMPLED_IMG, img_spv, 0, 0)
+        if found != 0 { return found }
+        id := self.alloc_id()
+        self.type_words.push(spv.encode_op(spv.OP_TYPE_SAMPLED_IMAGE, 3))
+        self.type_words.push(id)
+        self.type_words.push(img_spv)
+        self.record_type(TK_SAMPLED_IMG, img_spv, 0, 0, id)
+    }
+
+    fn emit_ptr_type(&mut self, sc: u32, pointee_spv: u32) -> u32 {
+        found := self.find_type(TK_PTR, sc, pointee_spv, 0)
+        if found != 0 { return found }
+        id := self.alloc_id()
+        self.type_words.push(spv.encode_op(spv.OP_TYPE_POINTER, 4))
+        self.type_words.push(id)
+        self.type_words.push(sc)
+        self.type_words.push(pointee_spv)
+        self.record_type(TK_PTR, sc, pointee_spv, 0, id)
+    }
+
+    fn emit_func_type(&mut self, ret_spv: u32, params: &[]u32) -> u32 {
+        for i in 0..i32(self.fn_type_table.len) {
+            e := &self.fn_type_table[i]
+            if e.ret_spv_id == ret_spv && i32(e.param_spv_ids.len) == i32(params.len) {
+                mut same := true
+                for j in 0..i32(params.len) {
+                    if e.param_spv_ids[j] != params[j] {
+                        same = false
+                        break
+                    }
+                }
+                if same { return e.spv_id }
+            }
+        }
+        id := self.alloc_id()
+        wc := u32(3 + i32(params.len))
+        self.type_words.push(spv.encode_op(spv.OP_TYPE_FUNCTION, wc))
+        self.type_words.push(id)
+        self.type_words.push(ret_spv)
+        mut copy_params: []u32 = []
+        for j in 0..i32(params.len) {
+            self.type_words.push(params[j])
+            copy_params.push(params[j])
+        }
+        self.fn_type_table.push(FuncTypeEntry {
+            ret_spv_id: ret_spv,
+            param_spv_ids: copy_params,
+            spv_id: id,
+        })
+        id
+    }
+
+    // ---- Constant Interning ----
+
+    fn find_const(&self, kind: i32, ty_spv: u32, bits: u32) -> u32 {
+        for i in 0..i32(self.const_table.len) {
+            e := &self.const_table[i]
+            if e.kind == kind && e.ty_spv_id == ty_spv && e.bits == bits {
+                return e.spv_id
+            }
+        }
+        0
+    }
+
+    fn record_const(&mut self, kind: i32, ty_spv: u32, bits: u32, spv_id: u32) -> u32 {
+        self.const_table.push(ConstEntry { kind: kind, ty_spv_id: ty_spv, bits: bits, spv_id: spv_id })
+        spv_id
+    }
+
+    fn const_bool(&mut self, v: bool) -> u32 {
+        bool_ty := self.emit_bool_type()
+        ck := if v { CK_BOOL_TRUE } else { CK_BOOL_FALSE }
+        bits: u32 = if v { 1 } else { 0 }
+        found := self.find_const(ck, bool_ty, bits)
+        if found != 0 { return found }
+        id := self.alloc_id()
+        op := if v { spv.OP_CONSTANT_TRUE } else { spv.OP_CONSTANT_FALSE }
+        self.type_words.push(spv.encode_op(op, 3))
+        self.type_words.push(bool_ty)
+        self.type_words.push(id)
+        self.record_const(ck, bool_ty, bits, id)
+    }
+
+    fn const_u32(&mut self, v: u32) -> u32 {
+        u32_ty := self.emit_int_type(32, 0)
+        found := self.find_const(CK_SCALAR, u32_ty, v)
+        if found != 0 { return found }
+        id := self.alloc_id()
+        self.type_words.push(spv.encode_op(spv.OP_CONSTANT, 4))
+        self.type_words.push(u32_ty)
+        self.type_words.push(id)
+        self.type_words.push(v)
+        self.record_const(CK_SCALAR, u32_ty, v, id)
+    }
+
+    fn const_i32(&mut self, v: i32) -> u32 {
+        i32_ty := self.emit_int_type(32, 1)
+        bits := i32_to_bits(v)
+        found := self.find_const(CK_SCALAR, i32_ty, bits)
+        if found != 0 { return found }
+        id := self.alloc_id()
+        self.type_words.push(spv.encode_op(spv.OP_CONSTANT, 4))
+        self.type_words.push(i32_ty)
+        self.type_words.push(id)
+        self.type_words.push(bits)
+        self.record_const(CK_SCALAR, i32_ty, bits, id)
+    }
+
+    fn const_f32(&mut self, v: f32) -> u32 {
+        f32_ty := self.emit_float_type(32)
+        bits := f32_to_bits(v)
+        found := self.find_const(CK_SCALAR, f32_ty, bits)
+        if found != 0 { return found }
+        id := self.alloc_id()
+        self.type_words.push(spv.encode_op(spv.OP_CONSTANT, 4))
+        self.type_words.push(f32_ty)
+        self.type_words.push(id)
+        self.type_words.push(bits)
+        self.record_const(CK_SCALAR, f32_ty, bits, id)
+    }
+
+    fn const_null(&mut self, ty_spv: u32) -> u32 {
+        found := self.find_const(CK_NULL, ty_spv, 0)
+        if found != 0 { return found }
+        id := self.alloc_id()
+        self.type_words.push(spv.encode_op(spv.OP_CONSTANT_NULL, 3))
+        self.type_words.push(ty_spv)
+        self.type_words.push(id)
+        self.record_const(CK_NULL, ty_spv, 0, id)
+    }
+
+    // ---- IR Type Emission (Plain vs Layout vs Block) ----
+
+    fn emit_struct_variant(&mut self, m: &ir.Module, sid: ir.StructId, is_layout: bool, is_block: bool) -> u32 {
+        tk := if is_block { TK_STRUCT_BLOCK } else if is_layout { TK_STRUCT_LAYOUT } else { TK_STRUCT_PLAIN }
+        found := self.find_type(tk, u32(sid), 0, 0)
+        if found != 0 { return found }
+
+        st := &m.structs[sid]
+        mut member_spv_ids: []u32 = []
+        for i in 0..i32(st.fields.len) {
+            f_ty := st.fields[i].ty
+            m_id := if is_layout || is_block {
+                self.emit_layout_type(m, f_ty)
+            } else {
+                self.emit_type(m, f_ty)
+            }
+            member_spv_ids.push(m_id)
+        }
+
+        id := self.alloc_id()
+        wc := u32(2 + i32(member_spv_ids.len))
+        self.type_words.push(spv.encode_op(spv.OP_TYPE_STRUCT, wc))
+        self.type_words.push(id)
+        for i in 0..i32(member_spv_ids.len) {
+            self.type_words.push(member_spv_ids[i])
+        }
+
+        // Debug names
+        sname := if is_block {
+            f"{st.name}_block"
+        } else if is_layout {
+            f"{st.name}_layout"
+        } else {
+            st.name.clone()
+        }
+        self.emit_name(id, sname)
+        for i in 0..i32(st.fields.len) {
+            self.emit_member_name(id, u32(i), st.fields[i].name.clone())
+        }
+
+        // Decorations
+        if is_block {
+            self.emit_decorate_0(id, spv.DEC_BLOCK)
+        }
+        if is_layout || is_block {
+            for i in 0..i32(st.fields.len) {
+                fld := &st.fields[i]
+                self.emit_member_decorate_1(id, u32(i), spv.DEC_OFFSET, u32(fld.offset))
+                mstride := matrix_stride_of(m, fld.ty)
+                if mstride > 0 {
+                    self.emit_member_decorate_0(id, u32(i), spv.DEC_COL_MAJOR)
+                    self.emit_member_decorate_1(id, u32(i), spv.DEC_MATRIX_STRIDE, u32(mstride))
+                }
+            }
+        }
+
+        self.record_type(tk, u32(sid), 0, 0, id)
+    }
+
+    fn emit_wrap_block_type(&mut self, member0_spv: u32, mat_stride: i32, label: string) -> u32 {
+        has_ms: u32 = if mat_stride > 0 { 1 } else { 0 }
+        found := self.find_type(TK_WRAP_BLOCK, member0_spv, has_ms, u32(mat_stride))
+        if found != 0 { return found }
+
+        id := self.alloc_id()
+        self.type_words.push(spv.encode_op(spv.OP_TYPE_STRUCT, 3))
+        self.type_words.push(id)
+        self.type_words.push(member0_spv)
+
+        self.emit_name(id, label)
+        self.emit_member_name(id, 0, "data")
+        self.emit_decorate_0(id, spv.DEC_BLOCK)
+        self.emit_member_decorate_1(id, 0, spv.DEC_OFFSET, 0)
+        if mat_stride > 0 {
+            self.emit_member_decorate_0(id, 0, spv.DEC_COL_MAJOR)
+            self.emit_member_decorate_1(id, 0, spv.DEC_MATRIX_STRIDE, u32(mat_stride))
+        }
+        self.record_type(TK_WRAP_BLOCK, member0_spv, has_ms, u32(mat_stride), id)
+    }
+
+    fn emit_type_impl(&mut self, m: &ir.Module, ty: ir.TypeId, is_layout: bool) -> u32 {
+        if ty < 0 || ty >= i32(m.types.len) {
+            self.set_error(f"invalid IR TypeId {ty}")
+            return self.emit_void_type()
+        }
+        t := &m.types[ty]
+        match t.kind {
+            .Void => self.emit_void_type(),
+            .Bool => self.emit_bool_type(),
+            .I32 => self.emit_int_type(32, 1),
+            .U32 => self.emit_int_type(32, 0),
+            .F32 => self.emit_float_type(32),
+            .Vector => {
+                elem_spv := self.emit_type_impl(m, t.elem_ty, false)
+                self.emit_vec_spv_type(elem_spv, u32(t.count))
+            },
+            .Matrix => {
+                f32_spv := self.emit_float_type(32)
+                col_spv := self.emit_vec_spv_type(f32_spv, u32(t.count))
+                self.emit_mat_spv_type(col_spv, u32(t.count))
+            },
+            .FixedArray => {
+                elem_spv := self.emit_type_impl(m, t.elem_ty, is_layout)
+                len_const := self.const_u32(u32(t.count))
+                if is_layout {
+                    found := self.find_type(TK_ARRAY_LAYOUT, elem_spv, len_const, u32(t.stride_bytes))
+                    if found != 0 { return found }
+                    id := self.alloc_id()
+                    self.type_words.push(spv.encode_op(spv.OP_TYPE_ARRAY, 4))
+                    self.type_words.push(id)
+                    self.type_words.push(elem_spv)
+                    self.type_words.push(len_const)
+                    self.emit_decorate_1(id, spv.DEC_ARRAY_STRIDE, u32(t.stride_bytes))
+                    self.record_type(TK_ARRAY_LAYOUT, elem_spv, len_const, u32(t.stride_bytes), id)
+                } else {
+                    found := self.find_type(TK_ARRAY_PLAIN, elem_spv, len_const, 0)
+                    if found != 0 { return found }
+                    id := self.alloc_id()
+                    self.type_words.push(spv.encode_op(spv.OP_TYPE_ARRAY, 4))
+                    self.type_words.push(id)
+                    self.type_words.push(elem_spv)
+                    self.type_words.push(len_const)
+                    self.record_type(TK_ARRAY_PLAIN, elem_spv, len_const, 0, id)
+                }
+            },
+            .RuntimeArray => {
+                elem_spv := self.emit_type_impl(m, t.elem_ty, true)
+                found := self.find_type(TK_RUNTIME_ARRAY, elem_spv, u32(t.stride_bytes), 0)
+                if found != 0 { return found }
+                id := self.alloc_id()
+                self.type_words.push(spv.encode_op(spv.OP_TYPE_RUNTIME_ARRAY, 3))
+                self.type_words.push(id)
+                self.type_words.push(elem_spv)
+                self.emit_decorate_1(id, spv.DEC_ARRAY_STRIDE, u32(t.stride_bytes))
+                self.record_type(TK_RUNTIME_ARRAY, elem_spv, u32(t.stride_bytes), 0, id)
+            },
+            .Struct => self.emit_struct_variant(m, t.struct_id, is_layout, false),
+            .Texture2D => self.emit_img2d_type(1, spv.IMG_FMT_UNKNOWN),
+            .Sampler => self.emit_sampler_type(),
+            .StorageTex2D => self.emit_img2d_type(2, spv.IMG_FMT_RGBA8),
+        }
+    }
+
+    fn emit_type(&mut self, m: &ir.Module, ty: ir.TypeId) -> u32 {
+        self.emit_type_impl(m, ty, false)
+    }
+
+    fn emit_layout_type(&mut self, m: &ir.Module, ty: ir.TypeId) -> u32 {
+        self.emit_type_impl(m, ty, true)
+    }
+
+    fn emit_block_struct_type(&mut self, m: &ir.Module, sid: ir.StructId) -> u32 {
+        self.emit_struct_variant(m, sid, true, true)
+    }
+
+    // ---- Global Variable Emission ----
+
+    fn emit_global_var(&mut self, ptr_ty: u32, sc: u32) -> u32 {
+        id := self.alloc_id()
+        self.type_words.push(spv.encode_op(spv.OP_VARIABLE, 4))
+        self.type_words.push(ptr_ty)
+        self.type_words.push(id)
+        self.type_words.push(sc)
+        id
+    }
+
+    fn ensure_global(&mut self, m: &ir.Module, gid: ir.GlobalId) -> u32 {
+        if self.global_var_ids[gid] != 0 {
+            return self.global_var_ids[gid]
+        }
+        g := &m.globals[gid]
+        sc := storage_to_spv(g.storage)
+        mut pointee_spv: u32 = 0
+        mut wrapped := false
+
+        if g.is_runtime_array_buffer {
+            // Runtime array storage buffer wrapped in a Block struct
+            arr_spv := self.emit_layout_type(m, g.ty)
+            mstride := matrix_stride_of(m, g.ty)
+            pointee_spv = self.emit_wrap_block_type(arr_spv, mstride, f"{g.name}_buf")
+            wrapped = true
+        } else if is_buffer_storage(g.storage) {
+            if m.types[g.ty].kind == .Struct {
+                pointee_spv = self.emit_block_struct_type(m, m.types[g.ty].struct_id)
+                wrapped = false
+            } else {
+                // Non-struct uniform/storage/push: wrap in a Block struct
+                inner_spv := self.emit_layout_type(m, g.ty)
+                mstride := matrix_stride_of(m, g.ty)
+                pointee_spv = self.emit_wrap_block_type(inner_spv, mstride, f"{g.name}_block")
+                wrapped = true
+            }
+        } else {
+            // Opaque UniformConstant resource (Texture2D, Sampler, StorageTex2D)
+            pointee_spv = self.emit_type(m, g.ty)
+            wrapped = false
+        }
+
+        ptr_ty := self.emit_ptr_type(sc, pointee_spv)
+        var_id := self.emit_global_var(ptr_ty, sc)
+        self.global_var_ids[gid] = var_id
+        self.global_is_wrapped[gid] = wrapped
+        self.emit_name(var_id, g.name.clone())
+
+        // DescriptorSet & Binding decorations (not on PushConstant)
+        if g.storage != .Push {
+            self.emit_decorate_1(var_id, spv.DEC_DESCRIPTOR_SET, u32(g.set))
+            self.emit_decorate_1(var_id, spv.DEC_BINDING, u32(g.binding))
+        }
+        if g.storage == .StorageRead || g.storage == .StorageTexRead {
+            self.emit_decorate_0(var_id, spv.DEC_NON_WRITABLE)
+        }
+        if g.storage == .StorageTexWrite {
+            self.emit_decorate_0(var_id, spv.DEC_NON_READABLE)
+        }
+
+        var_id
+    }
+
+    // ---- Function Body Instruction Helpers ----
+
+    fn emit_fn_var(&mut self, pointee_spv: u32) -> u32 {
+        ptr_ty := self.emit_ptr_type(spv.SC_FUNCTION, pointee_spv)
+        id := self.alloc_id()
+        self.fn_var_words.push(spv.encode_op(spv.OP_VARIABLE, 4))
+        self.fn_var_words.push(ptr_ty)
+        self.fn_var_words.push(id)
+        self.fn_var_words.push(spv.SC_FUNCTION)
+        id
+    }
+
+    fn emit_op_1(&mut self, op: u32, a: u32) {
+        self.fn_body_words.push(spv.encode_op(op, 2))
+        self.fn_body_words.push(a)
+    }
+
+    fn emit_op_2(&mut self, op: u32, a: u32, b: u32) {
+        self.fn_body_words.push(spv.encode_op(op, 3))
+        self.fn_body_words.push(a)
+        self.fn_body_words.push(b)
+    }
+
+    fn emit_op_3(&mut self, op: u32, a: u32, b: u32, c: u32) {
+        self.fn_body_words.push(spv.encode_op(op, 4))
+        self.fn_body_words.push(a)
+        self.fn_body_words.push(b)
+        self.fn_body_words.push(c)
+    }
+
+    fn emit_res_1(&mut self, op: u32, res_ty: u32, a: u32) -> u32 {
+        res := self.alloc_id()
+        self.fn_body_words.push(spv.encode_op(op, 4))
+        self.fn_body_words.push(res_ty)
+        self.fn_body_words.push(res)
+        self.fn_body_words.push(a)
+        res
+    }
+
+    fn emit_res_2(&mut self, op: u32, res_ty: u32, a: u32, b: u32) -> u32 {
+        res := self.alloc_id()
+        self.fn_body_words.push(spv.encode_op(op, 5))
+        self.fn_body_words.push(res_ty)
+        self.fn_body_words.push(res)
+        self.fn_body_words.push(a)
+        self.fn_body_words.push(b)
+        res
+    }
+
+    fn emit_res_3(&mut self, op: u32, res_ty: u32, a: u32, b: u32, c: u32) -> u32 {
+        res := self.alloc_id()
+        self.fn_body_words.push(spv.encode_op(op, 6))
+        self.fn_body_words.push(res_ty)
+        self.fn_body_words.push(res)
+        self.fn_body_words.push(a)
+        self.fn_body_words.push(b)
+        self.fn_body_words.push(c)
+        res
+    }
+
+    fn emit_composite_construct(&mut self, res_ty: u32, elems: &[]u32) -> u32 {
+        res := self.alloc_id()
+        wc := u32(3 + i32(elems.len))
+        self.fn_body_words.push(spv.encode_op(spv.OP_COMPOSITE_CONSTRUCT, wc))
+        self.fn_body_words.push(res_ty)
+        self.fn_body_words.push(res)
+        for i in 0..i32(elems.len) {
+            self.fn_body_words.push(elems[i])
+        }
+        res
+    }
+
+    fn emit_composite_extract(&mut self, res_ty: u32, comp: u32, idx: u32) -> u32 {
+        self.emit_res_2(spv.OP_COMPOSITE_EXTRACT, res_ty, comp, idx)
+    }
+
+    fn emit_ext_inst(&mut self, res_ty: u32, glsl_op: u32, args: &[]u32) -> u32 {
+        res := self.alloc_id()
+        wc := u32(5 + i32(args.len))
+        self.fn_body_words.push(spv.encode_op(spv.OP_EXT_INST, wc))
+        self.fn_body_words.push(res_ty)
+        self.fn_body_words.push(res)
+        self.fn_body_words.push(self.ext_glsl_id)
+        self.fn_body_words.push(glsl_op)
+        for i in 0..i32(args.len) {
+            self.fn_body_words.push(args[i])
+        }
+        res
+    }
+
+    fn emit_splat_vec(&mut self, vec_spv_ty: u32, scalar_id: u32, count: i32) -> u32 {
+        mut elems: []u32 = []
+        for _ in 0..count {
+            elems.push(scalar_id)
+        }
+        self.emit_composite_construct(vec_spv_ty, &elems)
+    }
+
+    // Coerce between plain and layout/block SPIR-V struct/array types when IDs differ.
+    fn coerce_value(
+        &mut self,
+        m: &ir.Module,
+        val_id: u32,
+        ir_ty: ir.TypeId,
+        from_spv_ty: u32,
+        from_layout: bool,
+        to_spv_ty: u32,
+        to_layout: bool,
+    ) -> u32 {
+        if from_spv_ty == to_spv_ty {
+            return val_id
+        }
+        t := &m.types[ir_ty]
+        match t.kind {
+            .Struct => {
+                st := &m.structs[t.struct_id]
+                mut elems: []u32 = []
+                for i in 0..i32(st.fields.len) {
+                    f_ty := st.fields[i].ty
+                    f_from := if from_layout { self.emit_layout_type(m, f_ty) } else { self.emit_type(m, f_ty) }
+                    f_to := if to_layout { self.emit_layout_type(m, f_ty) } else { self.emit_type(m, f_ty) }
+                    ext := self.emit_composite_extract(f_from, val_id, u32(i))
+                    coerced := self.coerce_value(m, ext, f_ty, f_from, from_layout, f_to, to_layout)
+                    elems.push(coerced)
+                }
+                self.emit_composite_construct(to_spv_ty, &elems)
+            },
+            .FixedArray => {
+                e_from := if from_layout { self.emit_layout_type(m, t.elem_ty) } else { self.emit_type(m, t.elem_ty) }
+                e_to := if to_layout { self.emit_layout_type(m, t.elem_ty) } else { self.emit_type(m, t.elem_ty) }
+                mut elems: []u32 = []
+                for i in 0..t.count {
+                    ext := self.emit_composite_extract(e_from, val_id, u32(i))
+                    coerced := self.coerce_value(m, ext, t.elem_ty, e_from, from_layout, e_to, to_layout)
+                    elems.push(coerced)
+                }
+                self.emit_composite_construct(to_spv_ty, &elems)
+            },
+            _ => val_id,
+        }
+    }
+
+    // ---- Lvalue / AccessChain Helpers ----
+
+    fn is_addressable(&self, m: &ir.Module, eid: ir.IrExprId) -> bool {
+        e := &m.exprs[eid]
+        match e.kind {
+            .LocalRef => !self.local_is_opaque[e.local_id],
+            .GlobalRef => !is_opaque_type(m, e.ty),
+            .FieldAccess => self.is_addressable(m, e.lhs),
+            .IndexAccess => self.is_addressable(m, e.lhs),
+            _ => false,
+        }
+    }
+
+    fn collect_access_chain(&mut self, m: &ir.Module, eid: ir.IrExprId) -> AccessChainRoot {
+        e := &m.exprs[eid]
+        match e.kind {
+            .LocalRef => {
+                AccessChainRoot {
+                    valid: true,
+                    var_id: self.local_var_ids[e.local_id],
+                    sc: spv.SC_FUNCTION,
+                    is_layout: false,
+                    is_block_struct: false,
+                    struct_id: ir.INVALID_ID,
+                    indices: [],
+                }
+            },
+            .GlobalRef => {
+                gid := e.global_id
+                var_id := self.ensure_global(m, gid)
+                g := &m.globals[gid]
+                sc := storage_to_spv(g.storage)
+                is_buf := is_buffer_storage(g.storage)
+                mut idxs: []u32 = []
+                mut is_blk := false
+                mut sid: ir.StructId = ir.INVALID_ID
+                if self.global_is_wrapped[gid] {
+                    idxs.push(self.const_u32(0))
+                } else if is_buf && m.types[g.ty].kind == .Struct {
+                    is_blk = true
+                    sid = m.types[g.ty].struct_id
+                }
+                AccessChainRoot {
+                    valid: true,
+                    var_id: var_id,
+                    sc: sc,
+                    is_layout: is_buf,
+                    is_block_struct: is_blk,
+                    struct_id: sid,
+                    indices: idxs,
+                }
+            },
+            .FieldAccess => {
+                mut root := self.collect_access_chain(m, e.lhs)
+                if !root.valid { return root }
+                root.indices.push(self.const_u32(u32(e.field_idx)))
+                root
+            },
+            .IndexAccess => {
+                mut root := self.collect_access_chain(m, e.lhs)
+                if !root.valid { return root }
+                idx_val := self.emit_expr(m, e.rhs)
+                root.indices.push(idx_val)
+                root
+            },
+            _ => {
+                AccessChainRoot {
+                    valid: false,
+                    var_id: 0,
+                    sc: 0,
+                    is_layout: false,
+                    is_block_struct: false,
+                    struct_id: ir.INVALID_ID,
+                    indices: [],
+                }
+            },
+        }
+    }
+
+    fn emit_lvalue_ptr(&mut self, m: &ir.Module, eid: ir.IrExprId) -> LValuePtr {
+        root := self.collect_access_chain(m, eid)
+        e_ty := m.exprs[eid].ty
+        if !root.valid {
+            self.set_error("cannot take address of non-lvalue expression")
+            return LValuePtr { ptr_id: 0, sc: spv.SC_FUNCTION, pointee_spv_ty: 0, is_layout: false }
+        }
+        if i32(root.indices.len) == 0 {
+            pointee := if root.is_block_struct {
+                self.emit_block_struct_type(m, root.struct_id)
+            } else if root.is_layout {
+                self.emit_layout_type(m, e_ty)
+            } else {
+                self.emit_type(m, e_ty)
+            }
+            return LValuePtr {
+                ptr_id: root.var_id,
+                sc: root.sc,
+                pointee_spv_ty: pointee,
+                is_layout: root.is_layout,
+            }
+        }
+        pointee := if root.is_layout {
+            self.emit_layout_type(m, e_ty)
+        } else {
+            self.emit_type(m, e_ty)
+        }
+        ptr_ty := self.emit_ptr_type(root.sc, pointee)
+        res := self.alloc_id()
+        wc := u32(4 + i32(root.indices.len))
+        self.fn_body_words.push(spv.encode_op(spv.OP_ACCESS_CHAIN, wc))
+        self.fn_body_words.push(ptr_ty)
+        self.fn_body_words.push(res)
+        self.fn_body_words.push(root.var_id)
+        for i in 0..i32(root.indices.len) {
+            self.fn_body_words.push(root.indices[i])
+        }
+        LValuePtr {
+            ptr_id: res,
+            sc: root.sc,
+            pointee_spv_ty: pointee,
+            is_layout: root.is_layout,
+        }
+    }
+
+    // ---- Cast & Select Helpers ----
+
+    fn emit_cast(&mut self, m: &ir.Module, val: u32, src_ty: ir.TypeId, dst_ty: ir.TypeId) -> u32 {
+        if src_ty == dst_ty { return val }
+        dst_spv := self.emit_type(m, dst_ty)
+        src_e := m.scalar_elem(src_ty)
+        dst_e := m.scalar_elem(dst_ty)
+        is_vec := m.is_vector(dst_ty)
+        vcount := if is_vec { m.types[dst_ty].count } else { 1 }
+
+        if src_e == ir.TY_F32 && dst_e == ir.TY_I32 {
+            return self.emit_res_1(spv.OP_CONVERT_F_TO_S, dst_spv, val)
+        }
+        if src_e == ir.TY_F32 && dst_e == ir.TY_U32 {
+            return self.emit_res_1(spv.OP_CONVERT_F_TO_U, dst_spv, val)
+        }
+        if src_e == ir.TY_I32 && dst_e == ir.TY_F32 {
+            return self.emit_res_1(spv.OP_CONVERT_S_TO_F, dst_spv, val)
+        }
+        if src_e == ir.TY_U32 && dst_e == ir.TY_F32 {
+            return self.emit_res_1(spv.OP_CONVERT_U_TO_F, dst_spv, val)
+        }
+        if (src_e == ir.TY_I32 && dst_e == ir.TY_U32) || (src_e == ir.TY_U32 && dst_e == ir.TY_I32) {
+            return self.emit_res_1(spv.OP_BITCAST, dst_spv, val)
+        }
+        if src_e == ir.TY_BOOL {
+            one := if dst_e == ir.TY_F32 {
+                self.const_f32(1.0)
+            } else if dst_e == ir.TY_U32 {
+                self.const_u32(1)
+            } else {
+                self.const_i32(1)
+            }
+            zero := if dst_e == ir.TY_F32 {
+                self.const_f32(0.0)
+            } else if dst_e == ir.TY_U32 {
+                self.const_u32(0)
+            } else {
+                self.const_i32(0)
+            }
+            t_id := if is_vec { self.emit_splat_vec(dst_spv, one, vcount) } else { one }
+            f_id := if is_vec { self.emit_splat_vec(dst_spv, zero, vcount) } else { zero }
+            return self.emit_res_3(spv.OP_SELECT, dst_spv, val, t_id, f_id)
+        }
+        if dst_e == ir.TY_BOOL {
+            src_spv := self.emit_type(m, src_ty)
+            zero := if src_e == ir.TY_F32 {
+                self.const_f32(0.0)
+            } else if src_e == ir.TY_U32 {
+                self.const_u32(0)
+            } else {
+                self.const_i32(0)
+            }
+            z_id := if m.is_vector(src_ty) { self.emit_splat_vec(src_spv, zero, m.types[src_ty].count) } else { zero }
+            op := if src_e == ir.TY_F32 { spv.OP_FUNORD_NOT_EQUAL } else { spv.OP_INOT_EQUAL }
+            return self.emit_res_2(op, dst_spv, val, z_id)
+        }
+        val
+    }
+
+    fn emit_select_val(&mut self, m: &ir.Module, cond: u32, cond_ty: ir.TypeId, tval: u32, fval: u32, res_ty: ir.TypeId) -> u32 {
+        t := &m.types[res_ty]
+        res_spv := self.emit_type(m, res_ty)
+        match t.kind {
+            .Bool | .I32 | .U32 | .F32 => {
+                self.emit_res_3(spv.OP_SELECT, res_spv, cond, tval, fval)
+            },
+            .Vector => {
+                // In SPIR-V 1.3, OpSelect on vectors requires a bvecN condition!
+                cond_id := if cond_ty == ir.TY_BOOL {
+                    bool_spv := self.emit_bool_type()
+                    bvec_spv := self.emit_vec_spv_type(bool_spv, u32(t.count))
+                    self.emit_splat_vec(bvec_spv, cond, t.count)
+                } else {
+                    cond
+                }
+                self.emit_res_3(spv.OP_SELECT, res_spv, cond_id, tval, fval)
+            },
+            .Matrix => {
+                col_ty := m.vector_of(ir.TY_F32, t.count)
+                col_spv := self.emit_type(m, col_ty)
+                mut cols: []u32 = []
+                for c in 0..t.count {
+                    tc := self.emit_composite_extract(col_spv, tval, u32(c))
+                    fc := self.emit_composite_extract(col_spv, fval, u32(c))
+                    sc := self.emit_select_val(m, cond, cond_ty, tc, fc, col_ty)
+                    cols.push(sc)
+                }
+                self.emit_composite_construct(res_spv, &cols)
+            },
+            .Struct => {
+                st := &m.structs[t.struct_id]
+                mut elems: []u32 = []
+                for i in 0..i32(st.fields.len) {
+                    f_ty := st.fields[i].ty
+                    f_spv := self.emit_type(m, f_ty)
+                    tf := self.emit_composite_extract(f_spv, tval, u32(i))
+                    ff := self.emit_composite_extract(f_spv, fval, u32(i))
+                    sf := self.emit_select_val(m, cond, cond_ty, tf, ff, f_ty)
+                    elems.push(sf)
+                }
+                self.emit_composite_construct(res_spv, &elems)
+            },
+            .FixedArray => {
+                e_spv := self.emit_type(m, t.elem_ty)
+                mut elems: []u32 = []
+                for i in 0..t.count {
+                    te := self.emit_composite_extract(e_spv, tval, u32(i))
+                    fe := self.emit_composite_extract(e_spv, fval, u32(i))
+                    se := self.emit_select_val(m, cond, cond_ty, te, fe, t.elem_ty)
+                    elems.push(se)
+                }
+                self.emit_composite_construct(res_spv, &elems)
+            },
+            _ => tval,
+        }
+    }
+
+    // ---- Expression Emission ----
+
+    fn emit_binary(&mut self, m: &ir.Module, e: &ir.IrExpr) -> u32 {
+        lhs_ty := m.exprs[e.lhs].ty
+        rhs_ty := m.exprs[e.rhs].ty
+        res_ty := e.ty
+        res_spv := self.emit_type(m, res_ty)
+
+        mut lv := self.emit_expr(m, e.lhs)
+        mut rv := self.emit_expr(m, e.rhs)
+
+        // Special multiplication forms (matrix/vector/scalar)
+        if e.bin_op == .Mul {
+            if m.is_matrix(lhs_ty) && m.is_matrix(rhs_ty) {
+                return self.emit_res_2(spv.OP_MATRIX_TIMES_MATRIX, res_spv, lv, rv)
+            }
+            if m.is_matrix(lhs_ty) && m.is_vector(rhs_ty) {
+                return self.emit_res_2(spv.OP_MATRIX_TIMES_VECTOR, res_spv, lv, rv)
+            }
+            if m.is_vector(lhs_ty) && m.is_matrix(rhs_ty) {
+                return self.emit_res_2(spv.OP_VECTOR_TIMES_MATRIX, res_spv, lv, rv)
+            }
+            if m.is_matrix(lhs_ty) && rhs_ty == ir.TY_F32 {
+                return self.emit_res_2(spv.OP_MATRIX_TIMES_SCALAR, res_spv, lv, rv)
+            }
+            if lhs_ty == ir.TY_F32 && m.is_matrix(rhs_ty) {
+                return self.emit_res_2(spv.OP_MATRIX_TIMES_SCALAR, res_spv, rv, lv)
+            }
+            if m.is_vector(lhs_ty) && rhs_ty == ir.TY_F32 && m.scalar_elem(lhs_ty) == ir.TY_F32 {
+                return self.emit_res_2(spv.OP_VECTOR_TIMES_SCALAR, res_spv, lv, rv)
+            }
+            if lhs_ty == ir.TY_F32 && m.is_vector(rhs_ty) && m.scalar_elem(rhs_ty) == ir.TY_F32 {
+                return self.emit_res_2(spv.OP_VECTOR_TIMES_SCALAR, res_spv, rv, lv)
+            }
+        }
+
+        // Matrix + Matrix or Matrix - Matrix (column-wise)
+        if m.is_matrix(lhs_ty) && m.is_matrix(rhs_ty) && (e.bin_op == .Add || e.bin_op == .Sub) {
+            n := m.types[lhs_ty].count
+            col_ty := m.vector_of(ir.TY_F32, n)
+            col_spv := self.emit_type(m, col_ty)
+            op := if e.bin_op == .Add { spv.OP_FADD } else { spv.OP_FSUB }
+            mut cols: []u32 = []
+            for c in 0..n {
+                lc := self.emit_composite_extract(col_spv, lv, u32(c))
+                rc := self.emit_composite_extract(col_spv, rv, u32(c))
+                cols.push(self.emit_res_2(op, col_spv, lc, rc))
+            }
+            return self.emit_composite_construct(res_spv, &cols)
+        }
+
+        // Splat scalar operand to vector when mixing vector and scalar
+        if m.is_vector(lhs_ty) && m.is_scalar(rhs_ty) {
+            l_spv := self.emit_type(m, lhs_ty)
+            rv = self.emit_splat_vec(l_spv, rv, m.types[lhs_ty].count)
+        } else if m.is_scalar(lhs_ty) && m.is_vector(rhs_ty) {
+            r_spv := self.emit_type(m, rhs_ty)
+            lv = self.emit_splat_vec(r_spv, lv, m.types[rhs_ty].count)
+        }
+
+        elem := m.scalar_elem(lhs_ty)
+        op := match e.bin_op {
+            .Add => if elem == ir.TY_F32 { spv.OP_FADD } else { spv.OP_IADD },
+            .Sub => if elem == ir.TY_F32 { spv.OP_FSUB } else { spv.OP_ISUB },
+            .Mul => if elem == ir.TY_F32 { spv.OP_FMUL } else { spv.OP_IMUL },
+            .Div => if elem == ir.TY_F32 {
+                spv.OP_FDIV
+            } else if elem == ir.TY_U32 {
+                spv.OP_UDIV
+            } else {
+                spv.OP_SDIV
+            },
+            .Mod => if elem == ir.TY_F32 {
+                spv.OP_FREM
+            } else if elem == ir.TY_U32 {
+                spv.OP_UMOD
+            } else {
+                spv.OP_SREM
+            },
+            .Eq => if elem == ir.TY_F32 {
+                spv.OP_FORD_EQUAL
+            } else if elem == ir.TY_BOOL {
+                OP_LOGICAL_EQUAL
+            } else {
+                spv.OP_IEQUAL
+            },
+            .NotEq => if elem == ir.TY_F32 {
+                spv.OP_FUNORD_NOT_EQUAL
+            } else if elem == ir.TY_BOOL {
+                OP_LOGICAL_NOT_EQUAL
+            } else {
+                spv.OP_INOT_EQUAL
+            },
+            .Lt => if elem == ir.TY_F32 {
+                spv.OP_FORD_LESS_THAN
+            } else if elem == ir.TY_U32 {
+                spv.OP_ULESS_THAN
+            } else {
+                spv.OP_SLESS_THAN
+            },
+            .LtEq => if elem == ir.TY_F32 {
+                spv.OP_FORD_LESS_THAN_EQUAL
+            } else if elem == ir.TY_U32 {
+                spv.OP_ULESS_THAN_EQUAL
+            } else {
+                spv.OP_SLESS_THAN_EQUAL
+            },
+            .Gt => if elem == ir.TY_F32 {
+                spv.OP_FORD_GREATER_THAN
+            } else if elem == ir.TY_U32 {
+                spv.OP_UGREATER_THAN
+            } else {
+                spv.OP_SGREATER_THAN
+            },
+            .GtEq => if elem == ir.TY_F32 {
+                spv.OP_FORD_GREATER_THAN_EQUAL
+            } else if elem == ir.TY_U32 {
+                spv.OP_UGREATER_THAN_EQUAL
+            } else {
+                spv.OP_SGREATER_THAN_EQUAL
+            },
+            .LogAnd => spv.OP_LOGICAL_AND,
+            .LogOr => spv.OP_LOGICAL_OR,
+            .BitAnd => spv.OP_BITWISE_AND,
+            .BitOr => spv.OP_BITWISE_OR,
+            .BitXor => spv.OP_BITWISE_XOR,
+            .Shl => spv.OP_SHIFT_LEFT_LOGICAL,
+            .Shr => if elem == ir.TY_I32 { spv.OP_SHIFT_RIGHT_ARITHMETIC } else { spv.OP_SHIFT_RIGHT_LOGICAL },
+        }
+        self.emit_res_2(op, res_spv, lv, rv)
+    }
+
+    fn emit_construct(&mut self, m: &ir.Module, e: &ir.IrExpr) -> u32 {
+        dst_ty := e.ty
+        dst_info := &m.types[dst_ty]
+        dst_spv := self.emit_type(m, dst_ty)
+
+        n_args := i32(e.args.len)
+        if n_args == 0 {
+            return self.const_null(dst_spv)
+        }
+
+        mut arg_vals: []u32 = []
+        mut arg_tys: []ir.TypeId = []
+        for i in 0..n_args {
+            aid := e.args[i]
+            arg_vals.push(self.emit_expr(m, aid))
+            arg_tys.push(m.exprs[aid].ty)
+        }
+
+        match dst_info.kind {
+            .Vector => {
+                if n_args == 1 {
+                    if arg_tys[0] == dst_ty {
+                        return arg_vals[0]
+                    }
+                    if m.is_scalar(arg_tys[0]) {
+                        cval := self.emit_cast(m, arg_vals[0], arg_tys[0], dst_info.elem_ty)
+                        return self.emit_splat_vec(dst_spv, cval, dst_info.count)
+                    }
+                    if m.is_vector(arg_tys[0]) {
+                        src_cnt := m.types[arg_tys[0]].count
+                        if src_cnt == dst_info.count {
+                            return self.emit_cast(m, arg_vals[0], arg_tys[0], dst_ty)
+                        }
+                        if src_cnt > dst_info.count {
+                            // Truncate wider vector via OpVectorShuffle
+                            res := self.alloc_id()
+                            wc := u32(5 + dst_info.count)
+                            self.fn_body_words.push(spv.encode_op(spv.OP_VECTOR_SHUFFLE, wc))
+                            self.fn_body_words.push(dst_spv)
+                            self.fn_body_words.push(res)
+                            self.fn_body_words.push(arg_vals[0])
+                            self.fn_body_words.push(arg_vals[0])
+                            for k in 0..dst_info.count {
+                                self.fn_body_words.push(u32(k))
+                            }
+                            return res
+                        }
+                    }
+                }
+                self.emit_composite_construct(dst_spv, &arg_vals)
+            },
+            .Matrix => {
+                n := dst_info.count
+                col_ty := m.vector_of(ir.TY_F32, n)
+                col_spv := self.emit_type(m, col_ty)
+
+                if n_args == 1 {
+                    if arg_tys[0] == dst_ty {
+                        return arg_vals[0]
+                    }
+                    if arg_tys[0] == ir.TY_F32 {
+                        // Diagonal matrix matN(s)
+                        zero := self.const_f32(0.0)
+                        mut cols: []u32 = []
+                        for c in 0..n {
+                            mut col_elems: []u32 = []
+                            for r in 0..n {
+                                if r == c { col_elems.push(arg_vals[0]) } else { col_elems.push(zero) }
+                            }
+                            cols.push(self.emit_composite_construct(col_spv, &col_elems))
+                        }
+                        return self.emit_composite_construct(dst_spv, &cols)
+                    }
+                    if m.is_matrix(arg_tys[0]) {
+                        // Resize matrix (e.g., mat3(mat4) or mat4(mat3))
+                        src_n := m.types[arg_tys[0]].count
+                        src_col_ty := m.vector_of(ir.TY_F32, src_n)
+                        src_col_spv := self.emit_type(m, src_col_ty)
+                        f32_spv := self.emit_float_type(32)
+                        zero := self.const_f32(0.0)
+                        one := self.const_f32(1.0)
+                        mut cols: []u32 = []
+                        for c in 0..n {
+                            mut col_elems: []u32 = []
+                            if c < src_n {
+                                scol := self.emit_composite_extract(src_col_spv, arg_vals[0], u32(c))
+                                for r in 0..n {
+                                    if r < src_n {
+                                        col_elems.push(self.emit_composite_extract(f32_spv, scol, u32(r)))
+                                    } else if r == c {
+                                        col_elems.push(one)
+                                    } else {
+                                        col_elems.push(zero)
+                                    }
+                                }
+                            } else {
+                                for r in 0..n {
+                                    if r == c { col_elems.push(one) } else { col_elems.push(zero) }
+                                }
+                            }
+                            cols.push(self.emit_composite_construct(col_spv, &col_elems))
+                        }
+                        return self.emit_composite_construct(dst_spv, &cols)
+                    }
+                }
+
+                if n_args == n && arg_tys[0] == col_ty {
+                    return self.emit_composite_construct(dst_spv, &arg_vals)
+                }
+
+                if n_args == n * n {
+                    mut cols: []u32 = []
+                    for c in 0..n {
+                        mut col_elems: []u32 = []
+                        for r in 0..n {
+                            col_elems.push(arg_vals[c * n + r])
+                        }
+                        cols.push(self.emit_composite_construct(col_spv, &col_elems))
+                    }
+                    return self.emit_composite_construct(dst_spv, &cols)
+                }
+
+                self.emit_composite_construct(dst_spv, &arg_vals)
+            },
+            .Struct | .FixedArray => {
+                self.emit_composite_construct(dst_spv, &arg_vals)
+            },
+            .Bool | .I32 | .U32 | .F32 => {
+                self.emit_cast(m, arg_vals[0], arg_tys[0], dst_ty)
+            },
+            _ => arg_vals[0],
+        }
+    }
+
+    fn emit_builtin(&mut self, m: &ir.Module, e: &ir.IrExpr) -> u32 {
+        bf := e.builtin_fn
+        res_ty := e.ty
+        res_spv := self.emit_type(m, res_ty)
+
+        // Special case: ArrayLen does NOT evaluate args[0] as an rvalue (it is a RuntimeArray buffer!)
+        if bf == .ArrayLen {
+            arg_e := &m.exprs[e.args[0]]
+            if arg_e.kind != .GlobalRef {
+                self.set_error("array_len argument must be a storage runtime-array global")
+                return self.const_u32(0)
+            }
+            var_id := self.ensure_global(m, arg_e.global_id)
+            u32_spv := self.emit_int_type(32, 0)
+            len_id := self.emit_res_2(spv.OP_ARRAY_LENGTH, u32_spv, var_id, 0)
+            if res_ty == ir.TY_I32 {
+                return self.emit_res_1(spv.OP_BITCAST, res_spv, len_id)
+            }
+            return len_id
+        }
+
+        // Evaluate all arguments
+        n_args := i32(e.args.len)
+        mut avals: []u32 = []
+        mut atys: []ir.TypeId = []
+        for i in 0..n_args {
+            aid := e.args[i]
+            avals.push(self.emit_expr(m, aid))
+            atys.push(m.exprs[aid].ty)
+        }
+
+        // Texture & Image operations
+        if bf == .Sample {
+            img_ty := self.emit_img2d_type(1, spv.IMG_FMT_UNKNOWN)
+            simg_ty := self.emit_sampled_image_type(img_ty)
+            simg := self.emit_res_2(spv.OP_SAMPLED_IMAGE, simg_ty, avals[0], avals[1])
+            if self.entry_stage == .Fragment {
+                return self.emit_res_2(spv.OP_IMAGE_SAMPLE_IMPLICIT_LOD, res_spv, simg, avals[2])
+            } else {
+                lod0 := self.const_f32(0.0)
+                res := self.alloc_id()
+                self.fn_body_words.push(spv.encode_op(spv.OP_IMAGE_SAMPLE_EXPLICIT_LOD, 7))
+                self.fn_body_words.push(res_spv)
+                self.fn_body_words.push(res)
+                self.fn_body_words.push(simg)
+                self.fn_body_words.push(avals[2])
+                self.fn_body_words.push(spv.IMG_OP_LOD)
+                self.fn_body_words.push(lod0)
+                return res
+            }
+        }
+        if bf == .SampleLod {
+            img_ty := self.emit_img2d_type(1, spv.IMG_FMT_UNKNOWN)
+            simg_ty := self.emit_sampled_image_type(img_ty)
+            simg := self.emit_res_2(spv.OP_SAMPLED_IMAGE, simg_ty, avals[0], avals[1])
+            res := self.alloc_id()
+            self.fn_body_words.push(spv.encode_op(spv.OP_IMAGE_SAMPLE_EXPLICIT_LOD, 7))
+            self.fn_body_words.push(res_spv)
+            self.fn_body_words.push(res)
+            self.fn_body_words.push(simg)
+            self.fn_body_words.push(avals[2])
+            self.fn_body_words.push(spv.IMG_OP_LOD)
+            self.fn_body_words.push(avals[3])
+            return res
+        }
+        if bf == .TexLoad {
+            if atys[0] == ir.TY_STORAGE_TEX {
+                return self.emit_res_2(spv.OP_IMAGE_READ, res_spv, avals[0], avals[1])
+            } else {
+                lod0 := self.const_i32(0)
+                res := self.alloc_id()
+                self.fn_body_words.push(spv.encode_op(spv.OP_IMAGE_FETCH, 7))
+                self.fn_body_words.push(res_spv)
+                self.fn_body_words.push(res)
+                self.fn_body_words.push(avals[0])
+                self.fn_body_words.push(avals[1])
+                self.fn_body_words.push(spv.IMG_OP_LOD)
+                self.fn_body_words.push(lod0)
+                return res
+            }
+        }
+        if bf == .TexStore {
+            self.emit_op_3(spv.OP_IMAGE_WRITE, avals[0], avals[1], avals[2])
+            return 0
+        }
+        if bf == .TexSize {
+            self.uses_image_query = true
+            if atys[0] == ir.TY_STORAGE_TEX {
+                return self.emit_res_1(spv.OP_IMAGE_QUERY_SIZE, res_spv, avals[0])
+            } else {
+                lod0 := self.const_i32(0)
+                return self.emit_res_2(spv.OP_IMAGE_QUERY_SIZE_LOD, res_spv, avals[0], lod0)
+            }
+        }
+
+        // Core SPIR-V vector / derivative / select ops
+        if bf == .Dot {
+            return self.emit_res_2(spv.OP_DOT, res_spv, avals[0], avals[1])
+        }
+        if bf == .Dpdx {
+            return self.emit_res_1(spv.OP_DPDX, res_spv, avals[0])
+        }
+        if bf == .Dpdy {
+            return self.emit_res_1(spv.OP_DPDY, res_spv, avals[0])
+        }
+        if bf == .Fwidth {
+            return self.emit_res_1(spv.OP_FWIDTH, res_spv, avals[0])
+        }
+        if bf == .Select {
+            // Support select(cond, true_val, false_val) (and fallback if cond is 3rd arg)
+            if m.scalar_elem(atys[0]) == ir.TY_BOOL {
+                return self.emit_select_val(m, avals[0], atys[0], avals[1], avals[2], res_ty)
+            } else if m.scalar_elem(atys[2]) == ir.TY_BOOL {
+                return self.emit_select_val(m, avals[2], atys[2], avals[1], avals[0], res_ty)
+            } else {
+                return self.emit_select_val(m, avals[0], atys[0], avals[1], avals[2], res_ty)
+            }
+        }
+
+        // GLSL.std.450 extended instructions
+        elem := m.scalar_elem(res_ty)
+        is_vec := m.is_vector(res_ty)
+        vcount := if is_vec { m.types[res_ty].count } else { 1 }
+
+        // Splat scalar args to match vector result type for functions requiring uniform operand types
+        if is_vec && (bf == .Min || bf == .Max || bf == .Clamp || bf == .Mix || bf == .Step || bf == .Smoothstep || bf == .Pow || bf == .Fma) {
+            for i in 0..n_args {
+                if m.is_scalar(atys[i]) {
+                    avals[i] = self.emit_splat_vec(res_spv, avals[i], vcount)
+                }
+            }
+        }
+
+        if bf == .Abs && elem == ir.TY_U32 {
+            return avals[0]
+        }
+
+        glsl_op := match bf {
+            .Abs => if elem == ir.TY_F32 { spv.GLSL_FABS } else { spv.GLSL_SABS },
+            .Sign => if elem == ir.TY_F32 { spv.GLSL_FSIGN } else { spv.GLSL_SSIGN },
+            .Floor => spv.GLSL_FLOOR,
+            .Ceil => spv.GLSL_CEIL,
+            .Round => spv.GLSL_ROUND,
+            .Trunc => spv.GLSL_TRUNC,
+            .Fract => spv.GLSL_FRACT,
+            .Min => if elem == ir.TY_F32 {
+                spv.GLSL_FMIN
+            } else if elem == ir.TY_U32 {
+                spv.GLSL_UMIN
+            } else {
+                spv.GLSL_SMIN
+            },
+            .Max => if elem == ir.TY_F32 {
+                spv.GLSL_FMAX
+            } else if elem == ir.TY_U32 {
+                spv.GLSL_UMAX
+            } else {
+                spv.GLSL_SMAX
+            },
+            .Clamp => if elem == ir.TY_F32 {
+                spv.GLSL_FCLAMP
+            } else if elem == ir.TY_U32 {
+                spv.GLSL_UCLAMP
+            } else {
+                spv.GLSL_SCLAMP
+            },
+            .Mix => spv.GLSL_FMIX,
+            .Step => spv.GLSL_STEP,
+            .Smoothstep => spv.GLSL_SMOOTHSTEP,
+            .Sqrt => spv.GLSL_SQRT,
+            .InverseSqrt => spv.GLSL_INVERSE_SQRT,
+            .Pow => spv.GLSL_POW,
+            .Exp => spv.GLSL_EXP,
+            .Exp2 => spv.GLSL_EXP2,
+            .Log => spv.GLSL_LOG,
+            .Log2 => spv.GLSL_LOG2,
+            .Sin => spv.GLSL_SIN,
+            .Cos => spv.GLSL_COS,
+            .Tan => spv.GLSL_TAN,
+            .Asin => spv.GLSL_ASIN,
+            .Acos => spv.GLSL_ACOS,
+            .Atan => spv.GLSL_ATAN,
+            .Atan2 => spv.GLSL_ATAN2,
+            .Fma => spv.GLSL_FMA,
+            .Degrees => spv.GLSL_DEGREES,
+            .Radians => spv.GLSL_RADIANS,
+            .Length => spv.GLSL_LENGTH,
+            .Distance => spv.GLSL_DISTANCE,
+            .Cross => spv.GLSL_CROSS,
+            .Normalize => spv.GLSL_NORMALIZE,
+            .Reflect => spv.GLSL_REFLECT,
+            .Refract => spv.GLSL_REFRACT,
+            _ => 0,
+        }
+
+        if glsl_op == 0 {
+            self.set_error(f"unsupported builtin function: {bf}")
+            return 0
+        }
+        self.emit_ext_inst(res_spv, glsl_op, &avals)
+    }
+
+    fn emit_expr(&mut self, m: &ir.Module, eid: ir.IrExprId) -> u32 {
+        e := &m.exprs[eid]
+        match e.kind {
+            .IntLit => {
+                if e.ty == ir.TY_U32 {
+                    self.const_u32(u32(e.int_val))
+                } else {
+                    self.const_i32(i32(e.int_val))
+                }
+            },
+            .FloatLit => self.const_f32(f32(e.float_val)),
+            .BoolLit => self.const_bool(e.bool_val),
+            .LocalRef => {
+                if self.local_is_opaque[e.local_id] {
+                    self.local_var_ids[e.local_id]
+                } else {
+                    ty_spv := self.emit_type(m, e.ty)
+                    self.emit_res_1(spv.OP_LOAD, ty_spv, self.local_var_ids[e.local_id])
+                }
+            },
+            .GlobalRef => {
+                var_id := self.ensure_global(m, e.global_id)
+                if is_opaque_type(m, e.ty) {
+                    ty_spv := self.emit_type(m, e.ty)
+                    self.emit_res_1(spv.OP_LOAD, ty_spv, var_id)
+                } else {
+                    lval := self.emit_lvalue_ptr(m, eid)
+                    loaded := self.emit_res_1(spv.OP_LOAD, lval.pointee_spv_ty, lval.ptr_id)
+                    plain_spv := self.emit_type(m, e.ty)
+                    self.coerce_value(m, loaded, e.ty, lval.pointee_spv_ty, lval.is_layout, plain_spv, false)
+                }
+            },
+            .Unary => {
+                val := self.emit_expr(m, e.lhs)
+                res_spv := self.emit_type(m, e.ty)
+                elem := m.scalar_elem(e.ty)
+                op := match e.unary_op {
+                    .Neg => if elem == ir.TY_F32 { spv.OP_FNEGATE } else { spv.OP_SNEGATE },
+                    .Not => spv.OP_LOGICAL_NOT,
+                    .BitNot => spv.OP_NOT,
+                }
+                self.emit_res_1(op, res_spv, val)
+            },
+            .Binary => self.emit_binary(m, e),
+            .Cast => {
+                val := self.emit_expr(m, e.lhs)
+                self.emit_cast(m, val, m.exprs[e.lhs].ty, e.ty)
+            },
+            .Construct => self.emit_construct(m, e),
+            .Swizzle => {
+                base_val := self.emit_expr(m, e.lhs)
+                res_spv := self.emit_type(m, e.ty)
+                if e.swizzle_len == 1 {
+                    self.emit_composite_extract(res_spv, base_val, u32(e.sw0))
+                } else {
+                    res := self.alloc_id()
+                    wc := u32(5 + e.swizzle_len)
+                    self.fn_body_words.push(spv.encode_op(spv.OP_VECTOR_SHUFFLE, wc))
+                    self.fn_body_words.push(res_spv)
+                    self.fn_body_words.push(res)
+                    self.fn_body_words.push(base_val)
+                    self.fn_body_words.push(base_val)
+                    for k in 0..e.swizzle_len {
+                        self.fn_body_words.push(u32(swizzle_comp(e, k)))
+                    }
+                    res
+                }
+            },
+            .FieldAccess => {
+                if self.is_addressable(m, eid) {
+                    lval := self.emit_lvalue_ptr(m, eid)
+                    loaded := self.emit_res_1(spv.OP_LOAD, lval.pointee_spv_ty, lval.ptr_id)
+                    plain_spv := self.emit_type(m, e.ty)
+                    self.coerce_value(m, loaded, e.ty, lval.pointee_spv_ty, lval.is_layout, plain_spv, false)
+                } else {
+                    base_val := self.emit_expr(m, e.lhs)
+                    res_spv := self.emit_type(m, e.ty)
+                    self.emit_composite_extract(res_spv, base_val, u32(e.field_idx))
+                }
+            },
+            .IndexAccess => {
+                if self.is_addressable(m, eid) {
+                    lval := self.emit_lvalue_ptr(m, eid)
+                    loaded := self.emit_res_1(spv.OP_LOAD, lval.pointee_spv_ty, lval.ptr_id)
+                    plain_spv := self.emit_type(m, e.ty)
+                    self.coerce_value(m, loaded, e.ty, lval.pointee_spv_ty, lval.is_layout, plain_spv, false)
+                } else {
+                    // Rvalue indexing (e.g. (a + b)[i] or mat_fn()[col])
+                    base_val := self.emit_expr(m, e.lhs)
+                    res_spv := self.emit_type(m, e.ty)
+                    idx_e := &m.exprs[e.rhs]
+                    if idx_e.kind == .IntLit {
+                        self.emit_composite_extract(res_spv, base_val, u32(idx_e.int_val))
+                    } else {
+                        base_spv := self.emit_type(m, m.exprs[e.lhs].ty)
+                        tmp_var := self.emit_fn_var(base_spv)
+                        self.emit_op_2(spv.OP_STORE, tmp_var, base_val)
+                        idx_val := self.emit_expr(m, e.rhs)
+                        elem_ptr_ty := self.emit_ptr_type(spv.SC_FUNCTION, res_spv)
+                        elem_ptr := self.emit_res_2(spv.OP_ACCESS_CHAIN, elem_ptr_ty, tmp_var, idx_val)
+                        self.emit_res_1(spv.OP_LOAD, res_spv, elem_ptr)
+                    }
+                }
+            },
+            .CallUser => {
+                fid := e.func_id
+                target_fn_id := self.func_spv_ids[fid]
+                res_spv := self.emit_type(m, e.ty)
+                mut avals: []u32 = []
+                for i in 0..i32(e.args.len) {
+                    avals.push(self.emit_expr(m, e.args[i]))
+                }
+                res := self.alloc_id()
+                wc := u32(4 + i32(avals.len))
+                self.fn_body_words.push(spv.encode_op(spv.OP_FUNCTION_CALL, wc))
+                self.fn_body_words.push(res_spv)
+                self.fn_body_words.push(res)
+                self.fn_body_words.push(target_fn_id)
+                for i in 0..i32(avals.len) {
+                    self.fn_body_words.push(avals[i])
+                }
+                res
+            },
+            .CallBuiltin => self.emit_builtin(m, e),
+            .SelectExpr => {
+                cond := self.emit_expr(m, e.lhs)
+                tval := self.emit_expr(m, e.rhs)
+                fval := self.emit_expr(m, e.extra)
+                self.emit_select_val(m, cond, m.exprs[e.lhs].ty, tval, fval, e.ty)
+            },
+        }
+    }
+
+    // ---- Statement Emission ----
+
+    fn emit_store(&mut self, m: &ir.Module, target_eid: ir.IrExprId, val_eid: ir.IrExprId) {
+        rhs_val := self.emit_expr(m, val_eid)
+        rhs_ty := m.exprs[val_eid].ty
+        target := &m.exprs[target_eid]
+
+        if target.kind == .Swizzle {
+            base_lval := self.emit_lvalue_ptr(m, target.lhs)
+            base_ty := m.exprs[target.lhs].ty
+            base_spv := self.emit_type(m, base_ty)
+            base_val := self.emit_res_1(spv.OP_LOAD, base_spv, base_lval.ptr_id)
+
+            new_vec := if target.swizzle_len == 1 {
+                self.emit_res_3(spv.OP_COMPOSITE_INSERT, base_spv, rhs_val, base_val, u32(target.sw0))
+            } else {
+                base_n := m.types[base_ty].count
+                mut comps: []u32 = [0, 1, 2, 3]
+                for k in 0..target.swizzle_len {
+                    sw := swizzle_comp(target, k)
+                    comps[sw] = u32(base_n + k)
+                }
+                res := self.alloc_id()
+                wc := u32(5 + base_n)
+                self.fn_body_words.push(spv.encode_op(spv.OP_VECTOR_SHUFFLE, wc))
+                self.fn_body_words.push(base_spv)
+                self.fn_body_words.push(res)
+                self.fn_body_words.push(base_val)
+                self.fn_body_words.push(rhs_val)
+                for k in 0..base_n {
+                    self.fn_body_words.push(comps[k])
+                }
+                res
+            }
+            self.emit_op_2(spv.OP_STORE, base_lval.ptr_id, new_vec)
+            return
+        }
+
+        lval := self.emit_lvalue_ptr(m, target_eid)
+        rhs_plain_spv := self.emit_type(m, rhs_ty)
+        coerced := self.coerce_value(m, rhs_val, rhs_ty, rhs_plain_spv, false, lval.pointee_spv_ty, lval.is_layout)
+        self.emit_op_2(spv.OP_STORE, lval.ptr_id, coerced)
+    }
+
+    fn emit_stmt(&mut self, m: &ir.Module, sid: ir.IrStmtId) {
+        if sid == ir.INVALID_ID || self.terminated {
+            return
+        }
+        s := &m.stmts[sid]
+        match s.kind {
+            .Block => {
+                for i in 0..i32(s.stmts.len) {
+                    if self.terminated { break }
+                    self.emit_stmt(m, s.stmts[i])
+                }
+            },
+            .LocalInit => {
+                var_id := self.local_var_ids[s.local_id]
+                if s.expr != ir.INVALID_ID {
+                    val := self.emit_expr(m, s.expr)
+                    self.emit_op_2(spv.OP_STORE, var_id, val)
+                } else {
+                    lty := self.cur_local_tys[s.local_id]
+                    lspv := self.emit_type(m, lty)
+                    z := self.const_null(lspv)
+                    self.emit_op_2(spv.OP_STORE, var_id, z)
+                }
+            },
+            .Store => {
+                self.emit_store(m, s.target_expr, s.expr)
+            },
+            .ExprStmt => {
+                if s.expr != ir.INVALID_ID {
+                    _ := self.emit_expr(m, s.expr)
+                }
+            },
+            .If => {
+                cond := self.emit_expr(m, s.expr)
+                then_lbl := self.alloc_id()
+                merge_lbl := self.alloc_id()
+                has_else := s.else_stmt != ir.INVALID_ID
+                else_lbl := if has_else { self.alloc_id() } else { merge_lbl }
+
+                self.emit_op_2(spv.OP_SELECTION_MERGE, merge_lbl, spv.SEL_CTRL_NONE)
+                self.emit_op_3(spv.OP_BRANCH_CONDITIONAL, cond, then_lbl, else_lbl)
+
+                // Then block
+                self.emit_op_1(spv.OP_LABEL, then_lbl)
+                self.terminated = false
+                self.emit_stmt(m, s.then_stmt)
+                if !self.terminated {
+                    self.emit_op_1(spv.OP_BRANCH, merge_lbl)
+                }
+
+                // Else block
+                if has_else {
+                    self.emit_op_1(spv.OP_LABEL, else_lbl)
+                    self.terminated = false
+                    self.emit_stmt(m, s.else_stmt)
+                    if !self.terminated {
+                        self.emit_op_1(spv.OP_BRANCH, merge_lbl)
+                    }
+                }
+
+                // Merge block
+                self.emit_op_1(spv.OP_LABEL, merge_lbl)
+                self.terminated = false
+            },
+            .While => {
+                header_lbl := self.alloc_id()
+                cond_lbl := self.alloc_id()
+                body_lbl := self.alloc_id()
+                cont_lbl := self.alloc_id()
+                merge_lbl := self.alloc_id()
+
+                self.emit_op_1(spv.OP_BRANCH, header_lbl)
+
+                // Loop header (OpLoopMerge immediately before branch to cond_lbl)
+                self.emit_op_1(spv.OP_LABEL, header_lbl)
+                self.emit_op_3(spv.OP_LOOP_MERGE, merge_lbl, cont_lbl, spv.LOOP_CTRL_NONE)
+                self.emit_op_1(spv.OP_BRANCH, cond_lbl)
+
+                // Condition block
+                self.emit_op_1(spv.OP_LABEL, cond_lbl)
+                self.terminated = false
+                if s.expr != ir.INVALID_ID {
+                    cond := self.emit_expr(m, s.expr)
+                    self.emit_op_3(spv.OP_BRANCH_CONDITIONAL, cond, body_lbl, merge_lbl)
+                } else {
+                    self.emit_op_1(spv.OP_BRANCH, body_lbl)
+                }
+
+                // Loop body
+                self.loop_stack.push(LoopTarget { merge_lbl: merge_lbl, cont_lbl: cont_lbl })
+                self.emit_op_1(spv.OP_LABEL, body_lbl)
+                self.terminated = false
+                self.emit_stmt(m, s.then_stmt)
+                if !self.terminated {
+                    self.emit_op_1(spv.OP_BRANCH, cont_lbl)
+                }
+                _ := self.loop_stack.pop()
+
+                // Continue target (runs `for` step statement if present, then back-edge to header)
+                self.emit_op_1(spv.OP_LABEL, cont_lbl)
+                self.terminated = false
+                if s.continue_stmt != ir.INVALID_ID {
+                    self.emit_stmt(m, s.continue_stmt)
+                }
+                if !self.terminated {
+                    self.emit_op_1(spv.OP_BRANCH, header_lbl)
+                }
+
+                // Merge block
+                self.emit_op_1(spv.OP_LABEL, merge_lbl)
+                self.terminated = false
+            },
+            .Return => {
+                if self.in_entry {
+                    if s.expr != ir.INVALID_ID {
+                        val := self.emit_expr(m, s.expr)
+                        if self.entry_out_is_struct {
+                            for fi in 0..i32(self.entry_out_vars.len) {
+                                fval := self.emit_composite_extract(self.entry_out_field_tys[fi], val, u32(fi))
+                                self.emit_op_2(spv.OP_STORE, self.entry_out_vars[fi], fval)
+                            }
+                        } else if self.entry_out_single_var != 0 {
+                            self.emit_op_2(spv.OP_STORE, self.entry_out_single_var, val)
+                        }
+                    }
+                    self.fn_body_words.push(spv.encode_op(spv.OP_RETURN, 1))
+                } else {
+                    if s.expr != ir.INVALID_ID {
+                        val := self.emit_expr(m, s.expr)
+                        self.emit_op_1(spv.OP_RETURN_VALUE, val)
+                    } else {
+                        self.fn_body_words.push(spv.encode_op(spv.OP_RETURN, 1))
+                    }
+                }
+                self.terminated = true
+            },
+            .Break => {
+                n := i32(self.loop_stack.len)
+                if n > 0 {
+                    self.emit_op_1(spv.OP_BRANCH, self.loop_stack[n - 1].merge_lbl)
+                } else {
+                    self.set_error("break statement outside of loop")
+                }
+                self.terminated = true
+            },
+            .Continue => {
+                n := i32(self.loop_stack.len)
+                if n > 0 {
+                    self.emit_op_1(spv.OP_BRANCH, self.loop_stack[n - 1].cont_lbl)
+                } else {
+                    self.set_error("continue statement outside of loop")
+                }
+                self.terminated = true
+            },
+            .Discard => {
+                self.fn_body_words.push(spv.encode_op(spv.OP_KILL, 1))
+                self.terminated = true
+            },
+        }
+    }
+
+    // ---- Entry I/O Setup ----
+
+    fn setup_entry_io(&mut self, m: &ir.Module, entry_fid: ir.FuncId) {
+        f := &m.funcs[entry_fid]
+
+        // Entry Input variables (from parameters 0..param_count)
+        for i in 0..f.param_count {
+            p := &f.locals[i]
+            if m.types[p.ty].kind == .Struct {
+                st := &m.structs[m.types[p.ty].struct_id]
+                st_spv := self.emit_type(m, p.ty)
+                mut fvars: []u32 = []
+                mut ftys: []u32 = []
+                for fi in 0..i32(st.fields.len) {
+                    fld := &st.fields[fi]
+                    f_spv := self.emit_type(m, fld.ty)
+                    ptr_ty := self.emit_ptr_type(spv.SC_INPUT, f_spv)
+                    v_id := self.emit_global_var(ptr_ty, spv.SC_INPUT)
+                    self.emit_name(v_id, f"in_{p.name}_{fld.name}")
+                    self.decorate_io_var(m, v_id, &fld.io, fld.ty, true)
+                    self.entry_interface_ids.push(v_id)
+                    fvars.push(v_id)
+                    ftys.push(f_spv)
+                }
+                self.entry_input_binds.push(EntryInputBind {
+                    local_idx: i,
+                    is_struct: true,
+                    struct_spv_ty: st_spv,
+                    single_var_id: 0,
+                    single_ty_id: 0,
+                    field_var_ids: fvars,
+                    field_ty_ids: ftys,
+                })
+            } else {
+                p_spv := self.emit_type(m, p.ty)
+                ptr_ty := self.emit_ptr_type(spv.SC_INPUT, p_spv)
+                v_id := self.emit_global_var(ptr_ty, spv.SC_INPUT)
+                self.emit_name(v_id, f"in_{p.name}")
+                self.decorate_io_var(m, v_id, &p.io, p.ty, true)
+                self.entry_interface_ids.push(v_id)
+                self.entry_input_binds.push(EntryInputBind {
+                    local_idx: i,
+                    is_struct: false,
+                    struct_spv_ty: 0,
+                    single_var_id: v_id,
+                    single_ty_id: p_spv,
+                    field_var_ids: [],
+                    field_ty_ids: [],
+                })
+            }
+        }
+
+        // Entry Output variables (from return type)
+        if f.ret_ty != ir.TY_VOID {
+            if m.types[f.ret_ty].kind == .Struct {
+                self.entry_out_is_struct = true
+                st := &m.structs[m.types[f.ret_ty].struct_id]
+                for fi in 0..i32(st.fields.len) {
+                    fld := &st.fields[fi]
+                    f_spv := self.emit_type(m, fld.ty)
+                    ptr_ty := self.emit_ptr_type(spv.SC_OUTPUT, f_spv)
+                    v_id := self.emit_global_var(ptr_ty, spv.SC_OUTPUT)
+                    self.emit_name(v_id, f"out_{fld.name}")
+                    self.decorate_io_var(m, v_id, &fld.io, fld.ty, false)
+                    self.entry_interface_ids.push(v_id)
+                    self.entry_out_vars.push(v_id)
+                    self.entry_out_field_tys.push(f_spv)
+                }
+            } else {
+                self.entry_out_is_struct = false
+                r_spv := self.emit_type(m, f.ret_ty)
+                ptr_ty := self.emit_ptr_type(spv.SC_OUTPUT, r_spv)
+                v_id := self.emit_global_var(ptr_ty, spv.SC_OUTPUT)
+                self.emit_name(v_id, "out_value")
+                self.decorate_io_var(m, v_id, &f.ret_io, f.ret_ty, false)
+                self.entry_interface_ids.push(v_id)
+                self.entry_out_single_var = v_id
+            }
+        }
+    }
+
+    // ---- Function Registration & Emission ----
+
+    fn register_func(&mut self, m: &ir.Module, fid: ir.FuncId, as_entry: bool) {
+        if self.func_spv_ids[fid] != 0 { return }
+        f := &m.funcs[fid]
+        fn_id := self.alloc_id()
+        self.func_spv_ids[fid] = fn_id
+        self.emit_name(fn_id, f.name.clone())
+
+        if as_entry {
+            void_ty := self.emit_void_type()
+            empty_params: []u32 = []
+            self.func_ty_ids[fid] = self.emit_func_type(void_ty, &empty_params)
+        } else {
+            ret_spv := self.emit_type(m, f.ret_ty)
+            mut param_spvs: []u32 = []
+            for i in 0..f.param_count {
+                param_spvs.push(self.emit_type(m, f.locals[i].ty))
+            }
+            self.func_ty_ids[fid] = self.emit_func_type(ret_spv, &param_spvs)
+        }
+    }
+
+    fn emit_function(&mut self, m: &ir.Module, fid: ir.FuncId, as_entry: bool) {
+        f := &m.funcs[fid]
+        fn_id := self.func_spv_ids[fid]
+        fn_ty_id := self.func_ty_ids[fid]
+        ret_spv := if as_entry { self.emit_void_type() } else { self.emit_type(m, f.ret_ty) }
+
+        // Reset per-function buffers
+        self.in_entry = as_entry
+        self.fn_var_words = []
+        self.fn_body_words = []
+        self.local_var_ids = []
+        self.local_is_opaque = []
+        self.cur_local_tys = []
+        self.terminated = false
+        self.loop_stack = []
+
+        // Emit function header & parameters into func_words
+        self.func_words.push(spv.encode_op(spv.OP_FUNCTION, 5))
+        self.func_words.push(ret_spv)
+        self.func_words.push(fn_id)
+        self.func_words.push(spv.FN_CTRL_NONE)
+        self.func_words.push(fn_ty_id)
+
+        mut helper_param_vals: []u32 = []
+        if !as_entry {
+            for i in 0..f.param_count {
+                p_ty := self.emit_type(m, f.locals[i].ty)
+                pid := self.alloc_id()
+                self.func_words.push(spv.encode_op(spv.OP_FUNCTION_PARAMETER, 3))
+                self.func_words.push(p_ty)
+                self.func_words.push(pid)
+                helper_param_vals.push(pid)
+            }
+        }
+
+        // Entry label of function
+        entry_lbl := self.alloc_id()
+        self.func_words.push(spv.encode_op(spv.OP_LABEL, 2))
+        self.func_words.push(entry_lbl)
+
+        // Allocate Function OpVariables for all non-opaque locals
+        for i in 0..i32(f.locals.len) {
+            loc := &f.locals[i]
+            self.cur_local_tys.push(loc.ty)
+            if !as_entry && i < f.param_count && is_opaque_type(m, loc.ty) {
+                self.local_var_ids.push(helper_param_vals[i])
+                self.local_is_opaque.push(true)
+            } else {
+                l_spv := self.emit_type(m, loc.ty)
+                v_id := self.emit_fn_var(l_spv)
+                self.emit_name(v_id, loc.name.clone())
+                self.local_var_ids.push(v_id)
+                self.local_is_opaque.push(false)
+            }
+        }
+
+        // Prologue: store entry I/O inputs or helper parameters into local Function vars
+        if as_entry {
+            for bi in 0..i32(self.entry_input_binds.len) {
+                local_idx := self.entry_input_binds[bi].local_idx
+                is_st := self.entry_input_binds[bi].is_struct
+                if is_st {
+                    st_spv := self.entry_input_binds[bi].struct_spv_ty
+                    n_f := i32(self.entry_input_binds[bi].field_var_ids.len)
+                    mut fvals: []u32 = []
+                    for fi in 0..n_f {
+                        fv_id := self.entry_input_binds[bi].field_var_ids[fi]
+                        ft_id := self.entry_input_binds[bi].field_ty_ids[fi]
+                        fvals.push(self.emit_res_1(spv.OP_LOAD, ft_id, fv_id))
+                    }
+                    combined := self.emit_composite_construct(st_spv, &fvals)
+                    self.emit_op_2(spv.OP_STORE, self.local_var_ids[local_idx], combined)
+                } else {
+                    sv_id := self.entry_input_binds[bi].single_var_id
+                    st_id := self.entry_input_binds[bi].single_ty_id
+                    loaded := self.emit_res_1(spv.OP_LOAD, st_id, sv_id)
+                    self.emit_op_2(spv.OP_STORE, self.local_var_ids[local_idx], loaded)
+                }
+            }
+        } else {
+            for i in 0..f.param_count {
+                if !self.local_is_opaque[i] {
+                    self.emit_op_2(spv.OP_STORE, self.local_var_ids[i], helper_param_vals[i])
+                }
+            }
+        }
+
+        // Emit body statements
+        self.emit_stmt(m, f.body)
+
+        // Ensure final block is terminated
+        if !self.terminated {
+            if as_entry || f.ret_ty == ir.TY_VOID {
+                self.fn_body_words.push(spv.encode_op(spv.OP_RETURN, 1))
+            } else {
+                z := self.const_null(ret_spv)
+                self.emit_op_1(spv.OP_RETURN_VALUE, z)
+            }
+        }
+
+        // Assemble function: OpVariables FIRST, then body instructions, then OpFunctionEnd
+        append_words(&mut self.func_words, &self.fn_var_words)
+        append_words(&mut self.func_words, &self.fn_body_words)
+        self.func_words.push(spv.encode_op(spv.OP_FUNCTION_END, 1))
+    }
+}
+
+// ---- Reachability Analysis for Helper Functions ----
+
+fn collect_calls_in_expr(m: &ir.Module, eid: ir.IrExprId, out: &mut []ir.FuncId) {
+    if eid == ir.INVALID_ID { return }
+    e := &m.exprs[eid]
+    if e.kind == .CallUser && e.func_id != ir.INVALID_ID {
+        out.push(e.func_id)
+    }
+    collect_calls_in_expr(m, e.lhs, out)
+    collect_calls_in_expr(m, e.rhs, out)
+    collect_calls_in_expr(m, e.extra, out)
+    for i in 0..i32(e.args.len) {
+        collect_calls_in_expr(m, e.args[i], out)
+    }
+}
+
+fn collect_calls_in_stmt(m: &ir.Module, sid: ir.IrStmtId, out: &mut []ir.FuncId) {
+    if sid == ir.INVALID_ID { return }
+    s := &m.stmts[sid]
+    collect_calls_in_expr(m, s.target_expr, out)
+    collect_calls_in_expr(m, s.expr, out)
+    for i in 0..i32(s.stmts.len) {
+        collect_calls_in_stmt(m, s.stmts[i], out)
+    }
+    collect_calls_in_stmt(m, s.then_stmt, out)
+    collect_calls_in_stmt(m, s.else_stmt, out)
+    collect_calls_in_stmt(m, s.continue_stmt, out)
+}
+
+fn find_reachable_helpers(m: &ir.Module, entry_fid: ir.FuncId) -> []ir.FuncId {
+    mut visited: []bool = []
+    for _ in 0..i32(m.funcs.len) {
+        visited.push(false)
+    }
+    visited[entry_fid] = true
+
+    mut queue: []ir.FuncId = [entry_fid]
+    mut helpers: []ir.FuncId = []
+    mut q_idx := 0
+    while q_idx < i32(queue.len) {
+        cur := queue[q_idx]
+        q_idx = q_idx + 1
+        mut calls: []ir.FuncId = []
+        collect_calls_in_stmt(m, m.funcs[cur].body, &mut calls)
+        for i in 0..i32(calls.len) {
+            callee := calls[i]
+            if callee >= 0 && callee < i32(m.funcs.len) && !visited[callee] {
+                visited[callee] = true
+                queue.push(callee)
+                helpers.push(callee)
+            }
+        }
+    }
+    helpers
+}
+
+// ---- Public Entry Point Emitter ----
+
+pub fn emit_entry(m: &ir.Module, entry_name: string) -> Result<[]u32, string> {
+    mut entry_fid: ir.FuncId = ir.INVALID_ID
+    for i in 0..i32(m.funcs.len) {
+        f := &m.funcs[i]
+        if f.is_entry && f.name == entry_name {
+            entry_fid = i
+            break
+        }
+    }
+    if entry_fid == ir.INVALID_ID {
+        return .Err(f"entry point '{entry_name}' not found")
+    }
+
+    entry_fn := &m.funcs[entry_fid]
+    mut em := Emitter::new(m, entry_fn.stage)
+
+    // Discover reachable helper functions
+    helpers := find_reachable_helpers(m, entry_fid)
+
+    // Register helper functions and entry function IDs & signatures
+    for i in 0..i32(helpers.len) {
+        em.register_func(m, helpers[i], false)
+    }
+    em.register_func(m, entry_fid, true)
+
+    // Create Input & Output global variables for entry point
+    em.setup_entry_io(m, entry_fid)
+
+    // Emit reachable helper functions first, then entry function
+    for i in 0..i32(helpers.len) {
+        em.emit_function(m, helpers[i], false)
+    }
+    em.emit_function(m, entry_fid, true)
+
+    if em.has_error {
+        return .Err(em.error_msg)
+    }
+
+    // ---- Assemble Final SPIR-V 1.3 Binary in Exact Spec Section Order ----
+    mut out: []u32 = []
+
+    // 1. 5-word Header
+    out.push(spv.SPV_MAGIC)
+    out.push(spv.SPV_VERSION_1_3)
+    out.push(spv.SPV_GENERATOR_ID)
+    out.push(em.next_id) // Bound
+    out.push(0)          // Schema
+
+    // 2. Capabilities
+    out.push(spv.encode_op(spv.OP_CAPABILITY, 2))
+    out.push(spv.CAP_SHADER)
+    if em.uses_image_query {
+        out.push(spv.encode_op(spv.OP_CAPABILITY, 2))
+        out.push(spv.CAP_IMAGE_QUERY)
+    }
+
+    // 3. ExtInstImport ("GLSL.std.450")
+    glsl_str := "GLSL.std.450"
+    out.push(spv.encode_op(spv.OP_EXT_INST_IMPORT, 2 + string_word_count(glsl_str)))
+    out.push(em.ext_glsl_id)
+    push_spv_string(&mut out, glsl_str)
+
+    // 4. MemoryModel
+    out.push(spv.encode_op(spv.OP_MEMORY_MODEL, 3))
+    out.push(spv.ADDR_LOGICAL)
+    out.push(spv.MEM_GLSL450)
+
+    // 5. EntryPoint (SPIR-V 1.3: ONLY Input and Output interface variables!)
+    exec_model := match entry_fn.stage {
+        .Vertex => spv.EXEC_MODEL_VERTEX,
+        .Fragment => spv.EXEC_MODEL_FRAGMENT,
+        .Compute => spv.EXEC_MODEL_GLCOMPUTE,
+    }
+    entry_spv_id := em.func_spv_ids[entry_fid]
+    ep_wc: u32 = u32(3) + string_word_count(entry_name) + u32(em.entry_interface_ids.len)
+    out.push(spv.encode_op(spv.OP_ENTRY_POINT, ep_wc))
+    out.push(exec_model)
+    out.push(entry_spv_id)
+    push_spv_string(&mut out, entry_name)
+    for i in 0..i32(em.entry_interface_ids.len) {
+        out.push(em.entry_interface_ids[i])
+    }
+
+    // 6. ExecutionMode
+    if entry_fn.stage == .Fragment {
+        out.push(spv.encode_op(spv.OP_EXECUTION_MODE, 3))
+        out.push(entry_spv_id)
+        out.push(spv.EXEC_MODE_ORIGIN_UPPER_LEFT)
+    } else if entry_fn.stage == .Compute {
+        wgx := if entry_fn.workgroup_x > 0 { u32(entry_fn.workgroup_x) } else { 1 }
+        wgy := if entry_fn.workgroup_y > 0 { u32(entry_fn.workgroup_y) } else { 1 }
+        wgz := if entry_fn.workgroup_z > 0 { u32(entry_fn.workgroup_z) } else { 1 }
+        out.push(spv.encode_op(spv.OP_EXECUTION_MODE, 6))
+        out.push(entry_spv_id)
+        out.push(spv.EXEC_MODE_LOCAL_SIZE)
+        out.push(wgx)
+        out.push(wgy)
+        out.push(wgz)
+    }
+
+    // 7. Debug Names (OpName / OpMemberName)
+    append_words(&mut out, &em.debug_words)
+
+    // 8. Annotations (OpDecorate / OpMemberDecorate)
+    append_words(&mut out, &em.decor_words)
+
+    // 9. Types, Constants, Global Variables
+    append_words(&mut out, &em.type_words)
+
+    // 10. Functions
+    append_words(&mut out, &em.func_words)
+
+    .Ok(move out)
+}
+
+@test
+fn test_emit_minimal_fragment() {
+    mut m := ir.Module::new()
+
+    // @fragment fn fs_main() -> @location(0) vec4 { return vec4(1.0, 0.0, 0.5, 1.0); }
+    sp := tok.Span::zero()
+    mut e0 := ir.IrExpr::empty(.FloatLit, ir.TY_F32, sp)
+    e0.float_val = 1.0
+    id0 := m.add_expr(move e0)
+    mut e1 := ir.IrExpr::empty(.FloatLit, ir.TY_F32, sp)
+    e1.float_val = 0.0
+    id1 := m.add_expr(move e1)
+    mut e2 := ir.IrExpr::empty(.FloatLit, ir.TY_F32, sp)
+    e2.float_val = 0.5
+    id2 := m.add_expr(move e2)
+    mut e3 := ir.IrExpr::empty(.FloatLit, ir.TY_F32, sp)
+    e3.float_val = 1.0
+    id3 := m.add_expr(move e3)
+
+    mut ctor := ir.IrExpr::empty(.Construct, ir.TY_VEC4, sp)
+    ctor.args = [id0, id1, id2, id3]
+    ctor_id := m.add_expr(move ctor)
+
+    mut ret_s := ir.IrStmt::empty(.Return, sp)
+    ret_s.expr = ctor_id
+    ret_id := m.add_stmt(move ret_s)
+
+    mut blk := ir.IrStmt::empty(.Block, sp)
+    blk.stmts = [ret_id]
+    blk_id := m.add_stmt(move blk)
+
+    mut ret_io := ast.IoAttr::empty()
+    ret_io.has_location = true
+    ret_io.location = 0
+
+    m.funcs.push(ir.IrFunc {
+        name: "fs_main",
+        is_entry: true,
+        stage: .Fragment,
+        workgroup_x: 0,
+        workgroup_y: 0,
+        workgroup_z: 0,
+        param_count: 0,
+        locals: [],
+        ret_ty: ir.TY_VEC4,
+        ret_io: ret_io,
+        body: blk_id,
+    })
+
+    res := emit_entry(&m, "fs_main")
+    assert(res.is_ok())
+    words := res.unwrap()
+    assert(words[0] == spv.SPV_MAGIC)
+    assert(words[1] == spv.SPV_VERSION_1_3)
+    bs := words_to_bytes(&words)
+    assert(i32(bs.len) == i32(words.len) * 4)
+}
+
+@test
+fn test_emit_vertex_full() {
+    mut m := ir.Module::new()
+    sp := tok.Span::zero()
+
+    // Fixed array [vec4; 2]
+    arr_vec4_2 := m.intern_fixed_array(ir.TY_VEC4, 2)
+
+    // struct Uniforms { mvp: mat4, tints: [vec4; 2], scale: f32 }
+    ubo_ty_id := i32(m.types.len)
+    m.types.push(ir.TypeInfo {
+        kind: .Struct, elem_ty: ir.INVALID_ID, count: 0, struct_id: 0,
+        size_bytes: 112, align_bytes: 16, stride_bytes: 0,
+    })
+    m.structs.push(ir.IrStruct {
+        name: "Uniforms",
+        fields: [
+            ir.IrStructField { name: "mvp", ty: ir.TY_MAT4, offset: 0, io: ast.IoAttr::empty() },
+            ir.IrStructField { name: "tints", ty: arr_vec4_2, offset: 64, io: ast.IoAttr::empty() },
+            ir.IrStructField { name: "scale", ty: ir.TY_F32, offset: 96, io: ast.IoAttr::empty() },
+        ],
+        size_bytes: 112,
+        align_bytes: 16,
+        type_id: ubo_ty_id,
+    })
+
+    // struct PushData { offset: vec4 }
+    push_ty_id := i32(m.types.len)
+    m.types.push(ir.TypeInfo {
+        kind: .Struct, elem_ty: ir.INVALID_ID, count: 0, struct_id: 1,
+        size_bytes: 16, align_bytes: 16, stride_bytes: 0,
+    })
+    m.structs.push(ir.IrStruct {
+        name: "PushData",
+        fields: [
+            ir.IrStructField { name: "offset", ty: ir.TY_VEC4, offset: 0, io: ast.IoAttr::empty() },
+        ],
+        size_bytes: 16,
+        align_bytes: 16,
+        type_id: push_ty_id,
+    })
+
+    // struct VsOut { @builtin(position) clip_pos: vec4, @location(0) uv: vec2, @location(1) @flat id: i32 }
+    mut io_pos := ast.IoAttr::empty()
+    io_pos.builtin = .Position
+    mut io_uv := ast.IoAttr::empty()
+    io_uv.has_location = true
+    io_uv.location = 0
+    mut io_id := ast.IoAttr::empty()
+    io_id.has_location = true
+    io_id.location = 1
+    io_id.flat = true
+
+    vsout_ty_id := i32(m.types.len)
+    m.types.push(ir.TypeInfo {
+        kind: .Struct, elem_ty: ir.INVALID_ID, count: 0, struct_id: 2,
+        size_bytes: 32, align_bytes: 16, stride_bytes: 0,
+    })
+    m.structs.push(ir.IrStruct {
+        name: "VsOut",
+        fields: [
+            ir.IrStructField { name: "clip_pos", ty: ir.TY_VEC4, offset: 0, io: io_pos },
+            ir.IrStructField { name: "uv", ty: ir.TY_VEC2, offset: 16, io: io_uv },
+            ir.IrStructField { name: "id", ty: ir.TY_I32, offset: 24, io: io_id },
+        ],
+        size_bytes: 32,
+        align_bytes: 16,
+        type_id: vsout_ty_id,
+    })
+
+    // Globals: 0 = ubo (Uniform set=0 binding=0), 1 = pc (Push)
+    m.globals.push(ir.IrGlobal { name: "ubo", storage: .Uniform, set: 0, binding: 0, ty: ubo_ty_id, is_runtime_array_buffer: false })
+    m.globals.push(ir.IrGlobal { name: "pc", storage: .Push, set: 0, binding: 0, ty: push_ty_id, is_runtime_array_buffer: false })
+
+    // Helper func 0: fn transform(mat: mat4, p: vec3) -> vec4 { return mat * vec4(p, 1.0); }
+    mut h_mat := ir.IrExpr::empty(.LocalRef, ir.TY_MAT4, sp)
+    h_mat.local_id = 0
+    h_mat_id := m.add_expr(move h_mat)
+    mut h_p := ir.IrExpr::empty(.LocalRef, ir.TY_VEC3, sp)
+    h_p.local_id = 1
+    h_p_id := m.add_expr(move h_p)
+    mut h_one := ir.IrExpr::empty(.FloatLit, ir.TY_F32, sp)
+    h_one.float_val = 1.0
+    h_one_id := m.add_expr(move h_one)
+    mut h_v4 := ir.IrExpr::empty(.Construct, ir.TY_VEC4, sp)
+    h_v4.args = [h_p_id, h_one_id]
+    h_v4_id := m.add_expr(move h_v4)
+    mut h_mul := ir.IrExpr::empty(.Binary, ir.TY_VEC4, sp)
+    h_mul.bin_op = .Mul
+    h_mul.lhs = h_mat_id
+    h_mul.rhs = h_v4_id
+    h_mul_id := m.add_expr(move h_mul)
+    mut h_ret := ir.IrStmt::empty(.Return, sp)
+    h_ret.expr = h_mul_id
+    h_ret_id := m.add_stmt(move h_ret)
+    mut h_blk := ir.IrStmt::empty(.Block, sp)
+    h_blk.stmts = [h_ret_id]
+    h_blk_id := m.add_stmt(move h_blk)
+
+    m.funcs.push(ir.IrFunc {
+        name: "transform",
+        is_entry: false,
+        stage: .Vertex,
+        workgroup_x: 0, workgroup_y: 0, workgroup_z: 0,
+        param_count: 2,
+        locals: [
+            ir.IrLocal { name: "mat", ty: ir.TY_MAT4, is_param: true, is_mut: false, io: ast.IoAttr::empty() },
+            ir.IrLocal { name: "p", ty: ir.TY_VEC3, is_param: true, is_mut: false, io: ast.IoAttr::empty() },
+        ],
+        ret_ty: ir.TY_VEC4,
+        ret_io: ast.IoAttr::empty(),
+        body: h_blk_id,
+    })
+
+    // Entry func 1: @vertex fn vs_main(@location(0) pos: vec3, @location(1) uv: vec2, @builtin(vertex_index) vid: i32) -> VsOut
+    mut p_pos_io := ast.IoAttr::empty()
+    p_pos_io.has_location = true
+    p_pos_io.location = 0
+    mut p_uv_io := ast.IoAttr::empty()
+    p_uv_io.has_location = true
+    p_uv_io.location = 1
+    mut p_vid_io := ast.IoAttr::empty()
+    p_vid_io.builtin = .VertexIndex
+
+    // let mut v = transform(ubo.mvp, pos) + pc.offset;
+    mut g_ubo := ir.IrExpr::empty(.GlobalRef, ubo_ty_id, sp)
+    g_ubo.global_id = 0
+    g_ubo_id := m.add_expr(move g_ubo)
+    mut f_mvp := ir.IrExpr::empty(.FieldAccess, ir.TY_MAT4, sp)
+    f_mvp.lhs = g_ubo_id
+    f_mvp.field_idx = 0
+    f_mvp_id := m.add_expr(move f_mvp)
+    mut l_pos := ir.IrExpr::empty(.LocalRef, ir.TY_VEC3, sp)
+    l_pos.local_id = 0
+    l_pos_id := m.add_expr(move l_pos)
+    mut call_t := ir.IrExpr::empty(.CallUser, ir.TY_VEC4, sp)
+    call_t.func_id = 0
+    call_t.args = [f_mvp_id, l_pos_id]
+    call_t_id := m.add_expr(move call_t)
+
+    mut g_pc := ir.IrExpr::empty(.GlobalRef, push_ty_id, sp)
+    g_pc.global_id = 1
+    g_pc_id := m.add_expr(move g_pc)
+    mut f_off := ir.IrExpr::empty(.FieldAccess, ir.TY_VEC4, sp)
+    f_off.lhs = g_pc_id
+    f_off.field_idx = 0
+    f_off_id := m.add_expr(move f_off)
+
+    mut add_v := ir.IrExpr::empty(.Binary, ir.TY_VEC4, sp)
+    add_v.bin_op = .Add
+    add_v.lhs = call_t_id
+    add_v.rhs = f_off_id
+    add_v_id := m.add_expr(move add_v)
+
+    mut init_v := ir.IrStmt::empty(.LocalInit, sp)
+    init_v.local_id = 3
+    init_v.expr = add_v_id
+    init_v_id := m.add_stmt(move init_v)
+
+    // v.xy = uv * ubo.scale;
+    mut l_v1 := ir.IrExpr::empty(.LocalRef, ir.TY_VEC4, sp)
+    l_v1.local_id = 3
+    l_v1_id := m.add_expr(move l_v1)
+    mut sw_xy := ir.IrExpr::empty(.Swizzle, ir.TY_VEC2, sp)
+    sw_xy.lhs = l_v1_id
+    sw_xy.swizzle_len = 2
+    sw_xy.sw0 = 0
+    sw_xy.sw1 = 1
+    sw_xy_id := m.add_expr(move sw_xy)
+
+    mut l_uv := ir.IrExpr::empty(.LocalRef, ir.TY_VEC2, sp)
+    l_uv.local_id = 1
+    l_uv_id := m.add_expr(move l_uv)
+    mut g_ubo2 := ir.IrExpr::empty(.GlobalRef, ubo_ty_id, sp)
+    g_ubo2.global_id = 0
+    g_ubo2_id := m.add_expr(move g_ubo2)
+    mut f_sc := ir.IrExpr::empty(.FieldAccess, ir.TY_F32, sp)
+    f_sc.lhs = g_ubo2_id
+    f_sc.field_idx = 2
+    f_sc_id := m.add_expr(move f_sc)
+    mut uv_sc := ir.IrExpr::empty(.Binary, ir.TY_VEC2, sp)
+    uv_sc.bin_op = .Mul
+    uv_sc.lhs = l_uv_id
+    uv_sc.rhs = f_sc_id
+    uv_sc_id := m.add_expr(move uv_sc)
+
+    mut st_sw := ir.IrStmt::empty(.Store, sp)
+    st_sw.target_expr = sw_xy_id
+    st_sw.expr = uv_sc_id
+    st_sw_id := m.add_stmt(move st_sw)
+
+    // select(vid > 0, v, ubo.tints[0])
+    mut l_vid := ir.IrExpr::empty(.LocalRef, ir.TY_I32, sp)
+    l_vid.local_id = 2
+    l_vid_id := m.add_expr(move l_vid)
+    mut i_zero := ir.IrExpr::empty(.IntLit, ir.TY_I32, sp)
+    i_zero.int_val = 0
+    i_zero_id := m.add_expr(move i_zero)
+    mut cmp := ir.IrExpr::empty(.Binary, ir.TY_BOOL, sp)
+    cmp.bin_op = .Gt
+    cmp.lhs = l_vid_id
+    cmp.rhs = i_zero_id
+    cmp_id := m.add_expr(move cmp)
+
+    mut l_v2 := ir.IrExpr::empty(.LocalRef, ir.TY_VEC4, sp)
+    l_v2.local_id = 3
+    l_v2_id := m.add_expr(move l_v2)
+    mut g_ubo3 := ir.IrExpr::empty(.GlobalRef, ubo_ty_id, sp)
+    g_ubo3.global_id = 0
+    g_ubo3_id := m.add_expr(move g_ubo3)
+    mut f_tints := ir.IrExpr::empty(.FieldAccess, arr_vec4_2, sp)
+    f_tints.lhs = g_ubo3_id
+    f_tints.field_idx = 1
+    f_tints_id := m.add_expr(move f_tints)
+    mut idx0 := ir.IrExpr::empty(.IntLit, ir.TY_I32, sp)
+    idx0.int_val = 0
+    idx0_id := m.add_expr(move idx0)
+    mut t0 := ir.IrExpr::empty(.IndexAccess, ir.TY_VEC4, sp)
+    t0.lhs = f_tints_id
+    t0.rhs = idx0_id
+    t0_id := m.add_expr(move t0)
+
+    mut sel := ir.IrExpr::empty(.SelectExpr, ir.TY_VEC4, sp)
+    sel.lhs = cmp_id
+    sel.rhs = l_v2_id
+    sel.extra = t0_id
+    sel_id := m.add_expr(move sel)
+
+    mut l_uv2 := ir.IrExpr::empty(.LocalRef, ir.TY_VEC2, sp)
+    l_uv2.local_id = 1
+    l_uv2_id := m.add_expr(move l_uv2)
+    mut l_vid2 := ir.IrExpr::empty(.LocalRef, ir.TY_I32, sp)
+    l_vid2.local_id = 2
+    l_vid2_id := m.add_expr(move l_vid2)
+
+    mut out_ctor := ir.IrExpr::empty(.Construct, vsout_ty_id, sp)
+    out_ctor.args = [sel_id, l_uv2_id, l_vid2_id]
+    out_ctor_id := m.add_expr(move out_ctor)
+
+    mut ret_s := ir.IrStmt::empty(.Return, sp)
+    ret_s.expr = out_ctor_id
+    ret_s_id := m.add_stmt(move ret_s)
+
+    mut body := ir.IrStmt::empty(.Block, sp)
+    body.stmts = [init_v_id, st_sw_id, ret_s_id]
+    body_id := m.add_stmt(move body)
+
+    m.funcs.push(ir.IrFunc {
+        name: "vs_main",
+        is_entry: true,
+        stage: .Vertex,
+        workgroup_x: 0, workgroup_y: 0, workgroup_z: 0,
+        param_count: 3,
+        locals: [
+            ir.IrLocal { name: "pos", ty: ir.TY_VEC3, is_param: true, is_mut: false, io: p_pos_io },
+            ir.IrLocal { name: "uv", ty: ir.TY_VEC2, is_param: true, is_mut: false, io: p_uv_io },
+            ir.IrLocal { name: "vid", ty: ir.TY_I32, is_param: true, is_mut: false, io: p_vid_io },
+            ir.IrLocal { name: "v", ty: ir.TY_VEC4, is_param: false, is_mut: true, io: ast.IoAttr::empty() },
+        ],
+        ret_ty: vsout_ty_id,
+        ret_io: ast.IoAttr::empty(),
+        body: body_id,
+    })
+
+    res := emit_entry(&m, "vs_main")
+    assert(res.is_ok())
+    words := res.unwrap()
+    assert(words[0] == spv.SPV_MAGIC)
+    assert(i32(words.len) > 50)
+}
+
+@test
+fn test_emit_fragment_full() {
+    mut m := ir.Module::new()
+    sp := tok.Span::zero()
+
+    // struct FsIn { @builtin(frag_coord) fc: vec4, @builtin(front_facing) ff: bool, @location(0) uv: vec2, @location(1) @flat id: i32 }
+    mut io_fc := ast.IoAttr::empty()
+    io_fc.builtin = .FragCoord
+    mut io_ff := ast.IoAttr::empty()
+    io_ff.builtin = .FrontFacing
+    mut io_uv := ast.IoAttr::empty()
+    io_uv.has_location = true
+    io_uv.location = 0
+    mut io_id := ast.IoAttr::empty()
+    io_id.has_location = true
+    io_id.location = 1
+    io_id.flat = true
+
+    fsin_ty := i32(m.types.len)
+    m.types.push(ir.TypeInfo {
+        kind: .Struct, elem_ty: ir.INVALID_ID, count: 0, struct_id: 0,
+        size_bytes: 32, align_bytes: 16, stride_bytes: 0,
+    })
+    m.structs.push(ir.IrStruct {
+        name: "FsIn",
+        fields: [
+            ir.IrStructField { name: "fc", ty: ir.TY_VEC4, offset: 0, io: io_fc },
+            ir.IrStructField { name: "ff", ty: ir.TY_BOOL, offset: 16, io: io_ff },
+            ir.IrStructField { name: "uv", ty: ir.TY_VEC2, offset: 20, io: io_uv },
+            ir.IrStructField { name: "id", ty: ir.TY_I32, offset: 28, io: io_id },
+        ],
+        size_bytes: 32,
+        align_bytes: 16,
+        type_id: fsin_ty,
+    })
+
+    // Globals: 0 = tex (Texture), 1 = samp (Sampler)
+    m.globals.push(ir.IrGlobal { name: "tex", storage: .Texture, set: 0, binding: 0, ty: ir.TY_TEXTURE2D, is_runtime_array_buffer: false })
+    m.globals.push(ir.IrGlobal { name: "samp", storage: .Sampler, set: 0, binding: 1, ty: ir.TY_SAMPLER, is_runtime_array_buffer: false })
+
+    // if (!in.ff) { discard; }
+    mut l_in0 := ir.IrExpr::empty(.LocalRef, fsin_ty, sp)
+    l_in0.local_id = 0
+    l_in0_id := m.add_expr(move l_in0)
+    mut f_ff := ir.IrExpr::empty(.FieldAccess, ir.TY_BOOL, sp)
+    f_ff.lhs = l_in0_id
+    f_ff.field_idx = 1
+    f_ff_id := m.add_expr(move f_ff)
+    mut not_ff := ir.IrExpr::empty(.Unary, ir.TY_BOOL, sp)
+    not_ff.unary_op = .Not
+    not_ff.lhs = f_ff_id
+    not_ff_id := m.add_expr(move not_ff)
+    disc_id := m.add_stmt(ir.IrStmt::empty(.Discard, sp))
+    mut if_disc := ir.IrStmt::empty(.If, sp)
+    if_disc.expr = not_ff_id
+    if_disc.then_stmt = disc_id
+    if_disc_id := m.add_stmt(move if_disc)
+
+    // let mut col = sample(tex, samp, in.uv);
+    mut g_tex := ir.IrExpr::empty(.GlobalRef, ir.TY_TEXTURE2D, sp)
+    g_tex.global_id = 0
+    g_tex_id := m.add_expr(move g_tex)
+    mut g_samp := ir.IrExpr::empty(.GlobalRef, ir.TY_SAMPLER, sp)
+    g_samp.global_id = 1
+    g_samp_id := m.add_expr(move g_samp)
+    mut l_in1 := ir.IrExpr::empty(.LocalRef, fsin_ty, sp)
+    l_in1.local_id = 0
+    l_in1_id := m.add_expr(move l_in1)
+    mut f_uv := ir.IrExpr::empty(.FieldAccess, ir.TY_VEC2, sp)
+    f_uv.lhs = l_in1_id
+    f_uv.field_idx = 2
+    f_uv_id := m.add_expr(move f_uv)
+    mut samp_call := ir.IrExpr::empty(.CallBuiltin, ir.TY_VEC4, sp)
+    samp_call.builtin_fn = .Sample
+    samp_call.args = [g_tex_id, g_samp_id, f_uv_id]
+    samp_call_id := m.add_expr(move samp_call)
+
+    mut init_col := ir.IrStmt::empty(.LocalInit, sp)
+    init_col.local_id = 1
+    init_col.expr = samp_call_id
+    init_col_id := m.add_stmt(move init_col)
+
+    // let sz = tex_size(tex); (triggers OpCapability ImageQuery!)
+    mut g_tex2 := ir.IrExpr::empty(.GlobalRef, ir.TY_TEXTURE2D, sp)
+    g_tex2.global_id = 0
+    g_tex2_id := m.add_expr(move g_tex2)
+    mut sz_call := ir.IrExpr::empty(.CallBuiltin, ir.TY_UVEC2, sp)
+    sz_call.builtin_fn = .TexSize
+    sz_call.args = [g_tex2_id]
+    sz_call_id := m.add_expr(move sz_call)
+    mut init_sz := ir.IrStmt::empty(.LocalInit, sp)
+    init_sz.local_id = 2
+    init_sz.expr = sz_call_id
+    init_sz_id := m.add_stmt(move init_sz)
+
+    // for (let mut i = 0; i < 4; i = i + 1) { if i == 2 { continue; } col = mix(col, vec4(1.0), 0.25); }
+    mut i0 := ir.IrExpr::empty(.IntLit, ir.TY_I32, sp)
+    i0.int_val = 0
+    i0_id := m.add_expr(move i0)
+    mut init_i := ir.IrStmt::empty(.LocalInit, sp)
+    init_i.local_id = 3
+    init_i.expr = i0_id
+    init_i_id := m.add_stmt(move init_i)
+
+    mut li_c := ir.IrExpr::empty(.LocalRef, ir.TY_I32, sp)
+    li_c.local_id = 3
+    li_c_id := m.add_expr(move li_c)
+    mut i4 := ir.IrExpr::empty(.IntLit, ir.TY_I32, sp)
+    i4.int_val = 4
+    i4_id := m.add_expr(move i4)
+    mut w_cond := ir.IrExpr::empty(.Binary, ir.TY_BOOL, sp)
+    w_cond.bin_op = .Lt
+    w_cond.lhs = li_c_id
+    w_cond.rhs = i4_id
+    w_cond_id := m.add_expr(move w_cond)
+
+    // continue_stmt: i = i + 1
+    mut li_lhs := ir.IrExpr::empty(.LocalRef, ir.TY_I32, sp)
+    li_lhs.local_id = 3
+    li_lhs_id := m.add_expr(move li_lhs)
+    mut li_rhs := ir.IrExpr::empty(.LocalRef, ir.TY_I32, sp)
+    li_rhs.local_id = 3
+    li_rhs_id := m.add_expr(move li_rhs)
+    mut i1 := ir.IrExpr::empty(.IntLit, ir.TY_I32, sp)
+    i1.int_val = 1
+    i1_id := m.add_expr(move i1)
+    mut i_inc := ir.IrExpr::empty(.Binary, ir.TY_I32, sp)
+    i_inc.bin_op = .Add
+    i_inc.lhs = li_rhs_id
+    i_inc.rhs = i1_id
+    i_inc_id := m.add_expr(move i_inc)
+    mut step_s := ir.IrStmt::empty(.Store, sp)
+    step_s.target_expr = li_lhs_id
+    step_s.expr = i_inc_id
+    step_s_id := m.add_stmt(move step_s)
+
+    // body: if i == 2 { continue; } col = mix(col, vec4(1.0), 0.25);
+    mut li_eq := ir.IrExpr::empty(.LocalRef, ir.TY_I32, sp)
+    li_eq.local_id = 3
+    li_eq_id := m.add_expr(move li_eq)
+    mut i2 := ir.IrExpr::empty(.IntLit, ir.TY_I32, sp)
+    i2.int_val = 2
+    i2_id := m.add_expr(move i2)
+    mut eq2 := ir.IrExpr::empty(.Binary, ir.TY_BOOL, sp)
+    eq2.bin_op = .Eq
+    eq2.lhs = li_eq_id
+    eq2.rhs = i2_id
+    eq2_id := m.add_expr(move eq2)
+    cont_s_id := m.add_stmt(ir.IrStmt::empty(.Continue, sp))
+    mut if_cont := ir.IrStmt::empty(.If, sp)
+    if_cont.expr = eq2_id
+    if_cont.then_stmt = cont_s_id
+    if_cont_id := m.add_stmt(move if_cont)
+
+    mut l_col_t := ir.IrExpr::empty(.LocalRef, ir.TY_VEC4, sp)
+    l_col_t.local_id = 1
+    l_col_t_id := m.add_expr(move l_col_t)
+    mut l_col_r := ir.IrExpr::empty(.LocalRef, ir.TY_VEC4, sp)
+    l_col_r.local_id = 1
+    l_col_r_id := m.add_expr(move l_col_r)
+    mut f1 := ir.IrExpr::empty(.FloatLit, ir.TY_F32, sp)
+    f1.float_val = 1.0
+    f1_id := m.add_expr(move f1)
+    mut splat1 := ir.IrExpr::empty(.Construct, ir.TY_VEC4, sp)
+    splat1.args = [f1_id]
+    splat1_id := m.add_expr(move splat1)
+    mut f025 := ir.IrExpr::empty(.FloatLit, ir.TY_F32, sp)
+    f025.float_val = 0.25
+    f025_id := m.add_expr(move f025)
+    mut mix_c := ir.IrExpr::empty(.CallBuiltin, ir.TY_VEC4, sp)
+    mix_c.builtin_fn = .Mix
+    mix_c.args = [l_col_r_id, splat1_id, f025_id]
+    mix_c_id := m.add_expr(move mix_c)
+    mut st_col := ir.IrStmt::empty(.Store, sp)
+    st_col.target_expr = l_col_t_id
+    st_col.expr = mix_c_id
+    st_col_id := m.add_stmt(move st_col)
+
+    mut w_body := ir.IrStmt::empty(.Block, sp)
+    w_body.stmts = [if_cont_id, st_col_id]
+    w_body_id := m.add_stmt(move w_body)
+
+    mut w_stmt := ir.IrStmt::empty(.While, sp)
+    w_stmt.expr = w_cond_id
+    w_stmt.then_stmt = w_body_id
+    w_stmt.continue_stmt = step_s_id
+    w_stmt_id := m.add_stmt(move w_stmt)
+
+    // return col + fwidth(col);
+    mut l_col_ret1 := ir.IrExpr::empty(.LocalRef, ir.TY_VEC4, sp)
+    l_col_ret1.local_id = 1
+    l_col_ret1_id := m.add_expr(move l_col_ret1)
+    mut l_col_ret2 := ir.IrExpr::empty(.LocalRef, ir.TY_VEC4, sp)
+    l_col_ret2.local_id = 1
+    l_col_ret2_id := m.add_expr(move l_col_ret2)
+    mut fw := ir.IrExpr::empty(.CallBuiltin, ir.TY_VEC4, sp)
+    fw.builtin_fn = .Fwidth
+    fw.args = [l_col_ret2_id]
+    fw_id := m.add_expr(move fw)
+    mut ret_sum := ir.IrExpr::empty(.Binary, ir.TY_VEC4, sp)
+    ret_sum.bin_op = .Add
+    ret_sum.lhs = l_col_ret1_id
+    ret_sum.rhs = fw_id
+    ret_sum_id := m.add_expr(move ret_sum)
+
+    mut ret_s := ir.IrStmt::empty(.Return, sp)
+    ret_s.expr = ret_sum_id
+    ret_s_id := m.add_stmt(move ret_s)
+
+    mut blk := ir.IrStmt::empty(.Block, sp)
+    blk.stmts = [if_disc_id, init_col_id, init_sz_id, init_i_id, w_stmt_id, ret_s_id]
+    blk_id := m.add_stmt(move blk)
+
+    mut ret_io := ast.IoAttr::empty()
+    ret_io.has_location = true
+    ret_io.location = 0
+
+    m.funcs.push(ir.IrFunc {
+        name: "fs_full",
+        is_entry: true,
+        stage: .Fragment,
+        workgroup_x: 0, workgroup_y: 0, workgroup_z: 0,
+        param_count: 1,
+        locals: [
+            ir.IrLocal { name: "in", ty: fsin_ty, is_param: true, is_mut: false, io: ast.IoAttr::empty() },
+            ir.IrLocal { name: "col", ty: ir.TY_VEC4, is_param: false, is_mut: true, io: ast.IoAttr::empty() },
+            ir.IrLocal { name: "sz", ty: ir.TY_UVEC2, is_param: false, is_mut: false, io: ast.IoAttr::empty() },
+            ir.IrLocal { name: "i", ty: ir.TY_I32, is_param: false, is_mut: true, io: ast.IoAttr::empty() },
+        ],
+        ret_ty: ir.TY_VEC4,
+        ret_io: ret_io,
+        body: blk_id,
+    })
+
+    res := emit_entry(&m, "fs_full")
+    assert(res.is_ok())
+    words := res.unwrap()
+    assert(words[0] == spv.SPV_MAGIC)
+    assert(i32(words.len) > 50)
+}
+
+@test
+fn test_emit_compute_full() {
+    mut m := ir.Module::new()
+    sp := tok.Span::zero()
+
+    // struct Particle { pos: vec4, vel: vec4 }
+    part_ty := i32(m.types.len)
+    m.types.push(ir.TypeInfo {
+        kind: .Struct, elem_ty: ir.INVALID_ID, count: 0, struct_id: 0,
+        size_bytes: 32, align_bytes: 16, stride_bytes: 0,
+    })
+    m.structs.push(ir.IrStruct {
+        name: "Particle",
+        fields: [
+            ir.IrStructField { name: "pos", ty: ir.TY_VEC4, offset: 0, io: ast.IoAttr::empty() },
+            ir.IrStructField { name: "vel", ty: ir.TY_VEC4, offset: 16, io: ast.IoAttr::empty() },
+        ],
+        size_bytes: 32,
+        align_bytes: 16,
+        type_id: part_ty,
+    })
+    rt_part_ty := m.intern_runtime_array(part_ty)
+
+    // Globals:
+    // 0 = src_buf (StorageRead []Particle)
+    // 1 = dst_buf (StorageReadWrite []Particle)
+    // 2 = src_img (StorageTexRead)
+    // 3 = dst_img (StorageTexWrite)
+    m.globals.push(ir.IrGlobal { name: "src_buf", storage: .StorageRead, set: 0, binding: 0, ty: rt_part_ty, is_runtime_array_buffer: true })
+    m.globals.push(ir.IrGlobal { name: "dst_buf", storage: .StorageReadWrite, set: 0, binding: 1, ty: rt_part_ty, is_runtime_array_buffer: true })
+    m.globals.push(ir.IrGlobal { name: "src_img", storage: .StorageTexRead, set: 0, binding: 2, ty: ir.TY_STORAGE_TEX, is_runtime_array_buffer: false })
+    m.globals.push(ir.IrGlobal { name: "dst_img", storage: .StorageTexWrite, set: 0, binding: 3, ty: ir.TY_STORAGE_TEX, is_runtime_array_buffer: false })
+
+    // idx = gid.x; if idx >= array_len(src_buf) { return; }
+    mut l_gid := ir.IrExpr::empty(.LocalRef, ir.TY_UVEC3, sp)
+    l_gid.local_id = 0
+    l_gid_id := m.add_expr(move l_gid)
+    mut sw_x := ir.IrExpr::empty(.Swizzle, ir.TY_U32, sp)
+    sw_x.lhs = l_gid_id
+    sw_x.swizzle_len = 1
+    sw_x.sw0 = 0
+    sw_x_id := m.add_expr(move sw_x)
+
+    mut g_src0 := ir.IrExpr::empty(.GlobalRef, rt_part_ty, sp)
+    g_src0.global_id = 0
+    g_src0_id := m.add_expr(move g_src0)
+    mut alen := ir.IrExpr::empty(.CallBuiltin, ir.TY_U32, sp)
+    alen.builtin_fn = .ArrayLen
+    alen.args = [g_src0_id]
+    alen_id := m.add_expr(move alen)
+
+    mut cmp := ir.IrExpr::empty(.Binary, ir.TY_BOOL, sp)
+    cmp.bin_op = .GtEq
+    cmp.lhs = sw_x_id
+    cmp.rhs = alen_id
+    cmp_id := m.add_expr(move cmp)
+
+    ret_early_id := m.add_stmt(ir.IrStmt::empty(.Return, sp))
+    mut if_oob := ir.IrStmt::empty(.If, sp)
+    if_oob.expr = cmp_id
+    if_oob.then_stmt = ret_early_id
+    if_oob_id := m.add_stmt(move if_oob)
+
+    // let mut p: Particle = src_buf[gid.x]; (tests layout -> plain struct coercion!)
+    mut g_src1 := ir.IrExpr::empty(.GlobalRef, rt_part_ty, sp)
+    g_src1.global_id = 0
+    g_src1_id := m.add_expr(move g_src1)
+    mut l_gid1 := ir.IrExpr::empty(.LocalRef, ir.TY_UVEC3, sp)
+    l_gid1.local_id = 0
+    l_gid1_id := m.add_expr(move l_gid1)
+    mut sw_x1 := ir.IrExpr::empty(.Swizzle, ir.TY_U32, sp)
+    sw_x1.lhs = l_gid1_id
+    sw_x1.swizzle_len = 1
+    sw_x1.sw0 = 0
+    sw_x1_id := m.add_expr(move sw_x1)
+    mut src_idx := ir.IrExpr::empty(.IndexAccess, part_ty, sp)
+    src_idx.lhs = g_src1_id
+    src_idx.rhs = sw_x1_id
+    src_idx_id := m.add_expr(move src_idx)
+
+    mut init_p := ir.IrStmt::empty(.LocalInit, sp)
+    init_p.local_id = 1
+    init_p.expr = src_idx_id
+    init_p_id := m.add_stmt(move init_p)
+
+    // p.pos = p.pos + p.vel;
+    mut lp_t := ir.IrExpr::empty(.LocalRef, part_ty, sp)
+    lp_t.local_id = 1
+    lp_t_id := m.add_expr(move lp_t)
+    mut fp_t := ir.IrExpr::empty(.FieldAccess, ir.TY_VEC4, sp)
+    fp_t.lhs = lp_t_id
+    fp_t.field_idx = 0
+    fp_t_id := m.add_expr(move fp_t)
+
+    mut lp_r1 := ir.IrExpr::empty(.LocalRef, part_ty, sp)
+    lp_r1.local_id = 1
+    lp_r1_id := m.add_expr(move lp_r1)
+    mut fp_r1 := ir.IrExpr::empty(.FieldAccess, ir.TY_VEC4, sp)
+    fp_r1.lhs = lp_r1_id
+    fp_r1.field_idx = 0
+    fp_r1_id := m.add_expr(move fp_r1)
+
+    mut lp_r2 := ir.IrExpr::empty(.LocalRef, part_ty, sp)
+    lp_r2.local_id = 1
+    lp_r2_id := m.add_expr(move lp_r2)
+    mut fp_r2 := ir.IrExpr::empty(.FieldAccess, ir.TY_VEC4, sp)
+    fp_r2.lhs = lp_r2_id
+    fp_r2.field_idx = 1
+    fp_r2_id := m.add_expr(move fp_r2)
+
+    mut pos_add := ir.IrExpr::empty(.Binary, ir.TY_VEC4, sp)
+    pos_add.bin_op = .Add
+    pos_add.lhs = fp_r1_id
+    pos_add.rhs = fp_r2_id
+    pos_add_id := m.add_expr(move pos_add)
+
+    mut st_pos := ir.IrStmt::empty(.Store, sp)
+    st_pos.target_expr = fp_t_id
+    st_pos.expr = pos_add_id
+    st_pos_id := m.add_stmt(move st_pos)
+
+    // dst_buf[gid.x] = p; (tests plain -> layout struct coercion!)
+    mut g_dst := ir.IrExpr::empty(.GlobalRef, rt_part_ty, sp)
+    g_dst.global_id = 1
+    g_dst_id := m.add_expr(move g_dst)
+    mut l_gid2 := ir.IrExpr::empty(.LocalRef, ir.TY_UVEC3, sp)
+    l_gid2.local_id = 0
+    l_gid2_id := m.add_expr(move l_gid2)
+    mut sw_x2 := ir.IrExpr::empty(.Swizzle, ir.TY_U32, sp)
+    sw_x2.lhs = l_gid2_id
+    sw_x2.swizzle_len = 1
+    sw_x2.sw0 = 0
+    sw_x2_id := m.add_expr(move sw_x2)
+    mut dst_idx := ir.IrExpr::empty(.IndexAccess, part_ty, sp)
+    dst_idx.lhs = g_dst_id
+    dst_idx.rhs = sw_x2_id
+    dst_idx_id := m.add_expr(move dst_idx)
+
+    mut lp_out := ir.IrExpr::empty(.LocalRef, part_ty, sp)
+    lp_out.local_id = 1
+    lp_out_id := m.add_expr(move lp_out)
+    mut st_dst := ir.IrStmt::empty(.Store, sp)
+    st_dst.target_expr = dst_idx_id
+    st_dst.expr = lp_out_id
+    st_dst_id := m.add_stmt(move st_dst)
+
+    // tex_store(dst_img, ivec2(gid.xy), tex_load(src_img, ivec2(gid.xy)));
+    mut g_si := ir.IrExpr::empty(.GlobalRef, ir.TY_STORAGE_TEX, sp)
+    g_si.global_id = 2
+    g_si_id := m.add_expr(move g_si)
+    mut g_di := ir.IrExpr::empty(.GlobalRef, ir.TY_STORAGE_TEX, sp)
+    g_di.global_id = 3
+    g_di_id := m.add_expr(move g_di)
+    mut l_gid3 := ir.IrExpr::empty(.LocalRef, ir.TY_UVEC3, sp)
+    l_gid3.local_id = 0
+    l_gid3_id := m.add_expr(move l_gid3)
+    mut sw_xy := ir.IrExpr::empty(.Swizzle, ir.TY_UVEC2, sp)
+    sw_xy.lhs = l_gid3_id
+    sw_xy.swizzle_len = 2
+    sw_xy.sw0 = 0
+    sw_xy.sw1 = 1
+    sw_xy_id := m.add_expr(move sw_xy)
+    mut coord1 := ir.IrExpr::empty(.Cast, ir.TY_IVEC2, sp)
+    coord1.lhs = sw_xy_id
+    coord1_id := m.add_expr(move coord1)
+    mut tload := ir.IrExpr::empty(.CallBuiltin, ir.TY_VEC4, sp)
+    tload.builtin_fn = .TexLoad
+    tload.args = [g_si_id, coord1_id]
+    tload_id := m.add_expr(move tload)
+
+    mut tstore := ir.IrExpr::empty(.CallBuiltin, ir.TY_VOID, sp)
+    tstore.builtin_fn = .TexStore
+    tstore.args = [g_di_id, coord1_id, tload_id]
+    tstore_id := m.add_expr(move tstore)
+    mut es_ts := ir.IrStmt::empty(.ExprStmt, sp)
+    es_ts.expr = tstore_id
+    es_ts_id := m.add_stmt(move es_ts)
+
+    mut blk := ir.IrStmt::empty(.Block, sp)
+    blk.stmts = [if_oob_id, init_p_id, st_pos_id, st_dst_id, es_ts_id]
+    blk_id := m.add_stmt(move blk)
+
+    mut io_gid := ast.IoAttr::empty()
+    io_gid.builtin = .GlobalInvocationId
+
+    m.funcs.push(ir.IrFunc {
+        name: "cs_main",
+        is_entry: true,
+        stage: .Compute,
+        workgroup_x: 64, workgroup_y: 1, workgroup_z: 1,
+        param_count: 1,
+        locals: [
+            ir.IrLocal { name: "gid", ty: ir.TY_UVEC3, is_param: true, is_mut: false, io: io_gid },
+            ir.IrLocal { name: "p", ty: part_ty, is_param: false, is_mut: true, io: ast.IoAttr::empty() },
+        ],
+        ret_ty: ir.TY_VOID,
+        ret_io: ast.IoAttr::empty(),
+        body: blk_id,
+    })
+
+    res := emit_entry(&m, "cs_main")
+    assert(res.is_ok())
+    words := res.unwrap()
+    assert(words[0] == spv.SPV_MAGIC)
+    assert(i32(words.len) > 50)
+}

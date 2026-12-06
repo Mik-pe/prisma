@@ -1,0 +1,476 @@
+// Typed Intermediate Representation (IR) for Prisma.
+// Shared cleanly between the semantic checker, SPIR-V 1.3 backend, and Metal (MSL) backend.
+
+import .ast as ast
+import .token as tok
+
+pub type TypeId = i32
+pub type IrExprId = i32
+pub type IrStmtId = i32
+pub type LocalId = i32
+pub type GlobalId = i32
+pub type FuncId = i32
+pub type StructId = i32
+
+pub const INVALID_ID: i32 = -1
+
+// Well-known primitive & built-in TypeIds (always populated in Module::new())
+pub const TY_VOID: TypeId        = 0
+pub const TY_BOOL: TypeId        = 1
+pub const TY_I32: TypeId         = 2
+pub const TY_U32: TypeId         = 3
+pub const TY_F32: TypeId         = 4
+pub const TY_VEC2: TypeId        = 5
+pub const TY_VEC3: TypeId        = 6
+pub const TY_VEC4: TypeId        = 7
+pub const TY_IVEC2: TypeId       = 8
+pub const TY_IVEC3: TypeId       = 9
+pub const TY_IVEC4: TypeId       = 10
+pub const TY_UVEC2: TypeId       = 11
+pub const TY_UVEC3: TypeId       = 12
+pub const TY_UVEC4: TypeId       = 13
+pub const TY_MAT2: TypeId        = 14
+pub const TY_MAT3: TypeId        = 15
+pub const TY_MAT4: TypeId        = 16
+pub const TY_TEXTURE2D: TypeId   = 17
+pub const TY_SAMPLER: TypeId     = 18
+pub const TY_STORAGE_TEX: TypeId = 19
+
+@derive(Eq, Hash, Display)
+pub enum TypeKind {
+    Void,
+    Bool,
+    I32,
+    U32,
+    F32,
+    Vector,       // elem_ty (F32/I32/U32/Bool), count (2..4)
+    Matrix,       // elem_ty (F32), cols (2..4), rows (2..4) — always square 2x2, 3x3, 4x4
+    FixedArray,   // elem_ty, count, stride
+    RuntimeArray, // elem_ty, stride
+    Struct,       // struct_id
+    Texture2D,
+    Sampler,
+    StorageTex2D, // rgba8 storage image
+}
+
+pub struct TypeInfo {
+    kind: TypeKind,
+    elem_ty: TypeId,
+    count: i32,
+    struct_id: StructId,
+    size_bytes: i32,   // std430 size (0 for runtime array / opaque)
+    align_bytes: i32,  // std430 alignment
+    stride_bytes: i32, // array stride or matrix column stride
+}
+
+pub struct IrStructField {
+    name: string,
+    ty: TypeId,
+    offset: i32,       // std430 byte offset
+    io: ast.IoAttr,
+}
+
+pub struct IrStruct {
+    name: string,
+    fields: []IrStructField,
+    size_bytes: i32,
+    align_bytes: i32,
+    type_id: TypeId,
+}
+
+pub struct IrGlobal {
+    name: string,
+    storage: ast.StorageClass,
+    set: i32,
+    binding: i32,
+    ty: TypeId,
+    // For storage buffers holding a RuntimeArray or Struct, SPIR-V wraps in a Block struct.
+    is_runtime_array_buffer: bool,
+}
+
+pub struct IrConst {
+    name: string,
+    ty: TypeId,
+    int_val: i64,
+    float_val: f64,
+    bool_val: bool,
+}
+
+pub struct IrLocal {
+    name: string,
+    ty: TypeId,
+    is_param: bool,
+    is_mut: bool,
+    io: ast.IoAttr,
+}
+
+@derive(Eq, Hash, Display)
+pub enum BuiltinFn {
+    None,
+    // Math (GLSL.std.450 / metal::)
+    Abs,
+    Sign,
+    Floor,
+    Ceil,
+    Round,
+    Trunc,
+    Fract,
+    Min,
+    Max,
+    Clamp,
+    Mix,
+    Step,
+    Smoothstep,
+    Sqrt,
+    InverseSqrt,
+    Pow,
+    Exp,
+    Exp2,
+    Log,
+    Log2,
+    Sin,
+    Cos,
+    Tan,
+    Asin,
+    Acos,
+    Atan,
+    Atan2,
+    Fma,
+    Degrees,
+    Radians,
+    // Vector & geometry
+    Length,
+    Distance,
+    Dot,
+    Cross,
+    Normalize,
+    Reflect,
+    Refract,
+    Select,
+    // Derivatives (fragment)
+    Dpdx,
+    Dpdy,
+    Fwidth,
+    // Texture & image operations
+    Sample,
+    SampleLod,
+    TexLoad,
+    TexStore,
+    TexSize,
+    // Storage runtime array length
+    ArrayLen,
+}
+
+@derive(Eq, Hash, Display)
+pub enum IrExprKind {
+    IntLit,       // int_val (typed I32 or U32 via expr.ty)
+    FloatLit,     // float_val (typed F32)
+    BoolLit,      // bool_val
+    LocalRef,     // local_id
+    GlobalRef,    // global_id
+    Unary,        // unary_op, lhs
+    Binary,       // bin_op, lhs, rhs
+    Cast,         // lhs -> expr.ty (scalar cast: f32/i32/u32/bool)
+    Construct,    // args -> expr.ty (vec/mat/struct/array constructor; single scalar splats to vec)
+    Swizzle,      // lhs, swizzle_len (1..4), swizzle[0..4] (component indices 0..3)
+    FieldAccess,  // lhs, field_idx
+    IndexAccess,  // lhs, rhs
+    CallUser,     // func_id, args
+    CallBuiltin,  // builtin_fn, args
+    SelectExpr,   // lhs (cond), rhs (true_val), extra (false_val)
+}
+
+pub struct IrExpr {
+    kind: IrExprKind,
+    ty: TypeId,
+    span: tok.Span,
+    int_val: i64,
+    float_val: f64,
+    bool_val: bool,
+    local_id: LocalId,
+    global_id: GlobalId,
+    func_id: FuncId,
+    field_idx: i32,
+    unary_op: ast.UnaryOp,
+    bin_op: ast.BinaryOp,
+    builtin_fn: BuiltinFn,
+    lhs: IrExprId,
+    rhs: IrExprId,
+    extra: IrExprId,
+    args: []IrExprId,
+    swizzle_len: i32,
+    sw0: i32,
+    sw1: i32,
+    sw2: i32,
+    sw3: i32,
+}
+
+impl IrExpr {
+    pub fn empty(kind: IrExprKind, ty: TypeId, span: tok.Span) -> Self {
+        Self {
+            kind: kind,
+            ty: ty,
+            span: span,
+            int_val: 0,
+            float_val: 0.0,
+            bool_val: false,
+            local_id: INVALID_ID,
+            global_id: INVALID_ID,
+            func_id: INVALID_ID,
+            field_idx: 0,
+            unary_op: .Neg,
+            bin_op: .Add,
+            builtin_fn: .None,
+            lhs: INVALID_ID,
+            rhs: INVALID_ID,
+            extra: INVALID_ID,
+            args: [],
+            swizzle_len: 0,
+            sw0: 0,
+            sw1: 0,
+            sw2: 0,
+            sw3: 0,
+        }
+    }
+}
+
+@derive(Eq, Hash, Display)
+pub enum IrStmtKind {
+    Block,      // stmts
+    LocalInit,  // local_id, expr (or INVALID_ID for zero init)
+    Store,      // target_expr (lvalue: LocalRef / GlobalRef / FieldAccess / IndexAccess / Swizzle), expr (rvalue — compound assigns are already desugared!)
+    ExprStmt,   // expr (e.g., void call like tex_store)
+    If,         // expr (cond), then_stmt, else_stmt (or INVALID_ID)
+    While,      // expr (cond), body = then_stmt, continue_stmt (or INVALID_ID — used when lowered from `for`)
+    Return,     // expr (or INVALID_ID)
+    Break,
+    Continue,
+    Discard,
+}
+
+pub struct IrStmt {
+    kind: IrStmtKind,
+    span: tok.Span,
+    local_id: LocalId,
+    target_expr: IrExprId,
+    expr: IrExprId,
+    stmts: []IrStmtId,
+    then_stmt: IrStmtId,
+    else_stmt: IrStmtId,
+    continue_stmt: IrStmtId,
+}
+
+impl IrStmt {
+    pub fn empty(kind: IrStmtKind, span: tok.Span) -> Self {
+        Self {
+            kind: kind,
+            span: span,
+            local_id: INVALID_ID,
+            target_expr: INVALID_ID,
+            expr: INVALID_ID,
+            stmts: [],
+            then_stmt: INVALID_ID,
+            else_stmt: INVALID_ID,
+            continue_stmt: INVALID_ID,
+        }
+    }
+}
+
+pub struct IrFunc {
+    name: string,
+    is_entry: bool,
+    stage: ast.Stage,
+    workgroup_x: i32,
+    workgroup_y: i32,
+    workgroup_z: i32,
+    param_count: i32,     // first param_count entries in locals[] are parameters
+    locals: []IrLocal,
+    ret_ty: TypeId,
+    ret_io: ast.IoAttr,
+    body: IrStmtId,
+}
+
+pub struct Module {
+    types: []TypeInfo,
+    structs: []IrStruct,
+    consts: []IrConst,
+    globals: []IrGlobal,
+    funcs: []IrFunc,
+    exprs: []IrExpr,
+    stmts: []IrStmt,
+}
+
+pub fn round_up(val: i32, align: i32) -> i32 {
+    if align <= 1 { return val }
+    rem := val % align
+    if rem == 0 { val } else { val + (align - rem) }
+}
+
+impl Module {
+    pub fn new() -> Self {
+        mut m := Self {
+            types: [],
+            structs: [],
+            consts: [],
+            globals: [],
+            funcs: [],
+            exprs: [],
+            stmts: [],
+        }
+        // Populate well-known TypeIds 0..19 in exact order!
+        m.types.push(TypeInfo { kind: .Void, elem_ty: INVALID_ID, count: 0, struct_id: INVALID_ID, size_bytes: 0, align_bytes: 1, stride_bytes: 0 })
+        m.types.push(TypeInfo { kind: .Bool, elem_ty: INVALID_ID, count: 1, struct_id: INVALID_ID, size_bytes: 4, align_bytes: 4, stride_bytes: 0 })
+        m.types.push(TypeInfo { kind: .I32, elem_ty: INVALID_ID, count: 1, struct_id: INVALID_ID, size_bytes: 4, align_bytes: 4, stride_bytes: 0 })
+        m.types.push(TypeInfo { kind: .U32, elem_ty: INVALID_ID, count: 1, struct_id: INVALID_ID, size_bytes: 4, align_bytes: 4, stride_bytes: 0 })
+        m.types.push(TypeInfo { kind: .F32, elem_ty: INVALID_ID, count: 1, struct_id: INVALID_ID, size_bytes: 4, align_bytes: 4, stride_bytes: 0 })
+        // f32 vectors (5..7)
+        m.types.push(TypeInfo { kind: .Vector, elem_ty: TY_F32, count: 2, struct_id: INVALID_ID, size_bytes: 8, align_bytes: 8, stride_bytes: 0 })
+        m.types.push(TypeInfo { kind: .Vector, elem_ty: TY_F32, count: 3, struct_id: INVALID_ID, size_bytes: 12, align_bytes: 16, stride_bytes: 0 })
+        m.types.push(TypeInfo { kind: .Vector, elem_ty: TY_F32, count: 4, struct_id: INVALID_ID, size_bytes: 16, align_bytes: 16, stride_bytes: 0 })
+        // i32 vectors (8..10)
+        m.types.push(TypeInfo { kind: .Vector, elem_ty: TY_I32, count: 2, struct_id: INVALID_ID, size_bytes: 8, align_bytes: 8, stride_bytes: 0 })
+        m.types.push(TypeInfo { kind: .Vector, elem_ty: TY_I32, count: 3, struct_id: INVALID_ID, size_bytes: 12, align_bytes: 16, stride_bytes: 0 })
+        m.types.push(TypeInfo { kind: .Vector, elem_ty: TY_I32, count: 4, struct_id: INVALID_ID, size_bytes: 16, align_bytes: 16, stride_bytes: 0 })
+        // u32 vectors (11..13)
+        m.types.push(TypeInfo { kind: .Vector, elem_ty: TY_U32, count: 2, struct_id: INVALID_ID, size_bytes: 8, align_bytes: 8, stride_bytes: 0 })
+        m.types.push(TypeInfo { kind: .Vector, elem_ty: TY_U32, count: 3, struct_id: INVALID_ID, size_bytes: 12, align_bytes: 16, stride_bytes: 0 })
+        m.types.push(TypeInfo { kind: .Vector, elem_ty: TY_U32, count: 4, struct_id: INVALID_ID, size_bytes: 16, align_bytes: 16, stride_bytes: 0 })
+        // f32 matrices (14..16) — std430 column-major
+        m.types.push(TypeInfo { kind: .Matrix, elem_ty: TY_F32, count: 2, struct_id: INVALID_ID, size_bytes: 16, align_bytes: 8, stride_bytes: 8 })
+        m.types.push(TypeInfo { kind: .Matrix, elem_ty: TY_F32, count: 3, struct_id: INVALID_ID, size_bytes: 48, align_bytes: 16, stride_bytes: 16 })
+        m.types.push(TypeInfo { kind: .Matrix, elem_ty: TY_F32, count: 4, struct_id: INVALID_ID, size_bytes: 64, align_bytes: 16, stride_bytes: 16 })
+        // Opaque GPU resources (17..19)
+        m.types.push(TypeInfo { kind: .Texture2D, elem_ty: INVALID_ID, count: 0, struct_id: INVALID_ID, size_bytes: 0, align_bytes: 1, stride_bytes: 0 })
+        m.types.push(TypeInfo { kind: .Sampler, elem_ty: INVALID_ID, count: 0, struct_id: INVALID_ID, size_bytes: 0, align_bytes: 1, stride_bytes: 0 })
+        m.types.push(TypeInfo { kind: .StorageTex2D, elem_ty: INVALID_ID, count: 0, struct_id: INVALID_ID, size_bytes: 0, align_bytes: 1, stride_bytes: 0 })
+        m
+    }
+
+    pub fn is_scalar(&self, ty: TypeId) -> bool {
+        ty == TY_BOOL || ty == TY_I32 || ty == TY_U32 || ty == TY_F32
+    }
+
+    pub fn is_int_scalar(&self, ty: TypeId) -> bool {
+        ty == TY_I32 || ty == TY_U32
+    }
+
+    pub fn is_float_or_fvec(&self, ty: TypeId) -> bool {
+        ty == TY_F32 || ty == TY_VEC2 || ty == TY_VEC3 || ty == TY_VEC4
+    }
+
+    pub fn is_vector(&self, ty: TypeId) -> bool {
+        if ty < 0 || ty >= i32(self.types.len) { return false }
+        self.types[ty].kind == .Vector
+    }
+
+    pub fn is_matrix(&self, ty: TypeId) -> bool {
+        if ty < 0 || ty >= i32(self.types.len) { return false }
+        self.types[ty].kind == .Matrix
+    }
+
+    pub fn vector_of(&self, elem_ty: TypeId, count: i32) -> TypeId {
+        if elem_ty == TY_F32 {
+            if count == 2 { return TY_VEC2 }
+            if count == 3 { return TY_VEC3 }
+            if count == 4 { return TY_VEC4 }
+        } else if elem_ty == TY_I32 {
+            if count == 2 { return TY_IVEC2 }
+            if count == 3 { return TY_IVEC3 }
+            if count == 4 { return TY_IVEC4 }
+        } else if elem_ty == TY_U32 {
+            if count == 2 { return TY_UVEC2 }
+            if count == 3 { return TY_UVEC3 }
+            if count == 4 { return TY_UVEC4 }
+        }
+        INVALID_ID
+    }
+
+    pub fn scalar_elem(&self, ty: TypeId) -> TypeId {
+        if ty < 0 || ty >= i32(self.types.len) { return INVALID_ID }
+        t := &self.types[ty]
+        match t.kind {
+            .Bool | .I32 | .U32 | .F32 => ty,
+            .Vector | .Matrix => t.elem_ty,
+            _ => INVALID_ID,
+        }
+    }
+
+    pub fn intern_fixed_array(&mut self, elem_ty: TypeId, count: i32) -> TypeId {
+        for i in 0..i32(self.types.len) {
+            t := &self.types[i]
+            if t.kind == .FixedArray && t.elem_ty == elem_ty && t.count == count {
+                return i
+            }
+        }
+        et := &self.types[elem_ty]
+        stride := round_up(et.size_bytes, et.align_bytes)
+        id := i32(self.types.len)
+        self.types.push(TypeInfo {
+            kind: .FixedArray,
+            elem_ty: elem_ty,
+            count: count,
+            struct_id: INVALID_ID,
+            size_bytes: stride * count,
+            align_bytes: et.align_bytes,
+            stride_bytes: stride,
+        })
+        id
+    }
+
+    pub fn intern_runtime_array(&mut self, elem_ty: TypeId) -> TypeId {
+        for i in 0..i32(self.types.len) {
+            t := &self.types[i]
+            if t.kind == .RuntimeArray && t.elem_ty == elem_ty {
+                return i
+            }
+        }
+        et := &self.types[elem_ty]
+        stride := round_up(et.size_bytes, et.align_bytes)
+        id := i32(self.types.len)
+        self.types.push(TypeInfo {
+            kind: .RuntimeArray,
+            elem_ty: elem_ty,
+            count: 0,
+            struct_id: INVALID_ID,
+            size_bytes: 0,
+            align_bytes: et.align_bytes,
+            stride_bytes: stride,
+        })
+        id
+    }
+
+    pub fn add_expr(&mut self, move e: IrExpr) -> IrExprId {
+        id := i32(self.exprs.len)
+        self.exprs.push(move e)
+        id
+    }
+
+    pub fn add_stmt(&mut self, move s: IrStmt) -> IrStmtId {
+        id := i32(self.stmts.len)
+        self.stmts.push(move s)
+        id
+    }
+
+    pub fn type_name(&self, ty: TypeId) -> string {
+        if ty < 0 || ty >= i32(self.types.len) { return "<invalid>" }
+        t := &self.types[ty]
+        match t.kind {
+            .Void => "void",
+            .Bool => "bool",
+            .I32 => "i32",
+            .U32 => "u32",
+            .F32 => "f32",
+            .Vector => {
+                prefix := if t.elem_ty == TY_I32 { "ivec" } else if t.elem_ty == TY_U32 { "uvec" } else if t.elem_ty == TY_BOOL { "bvec" } else { "vec" }
+                f"{prefix}{t.count}"
+            },
+            .Matrix => f"mat{t.count}",
+            .Struct => self.structs[t.struct_id].name.clone(),
+            .FixedArray => f"[{self.type_name(t.elem_ty)}; {t.count}]",
+            .RuntimeArray => f"[]{self.type_name(t.elem_ty)}",
+            .Texture2D => "texture2d",
+            .Sampler => "sampler",
+            .StorageTex2D => "storage_tex2d",
+        }
+    }
+}

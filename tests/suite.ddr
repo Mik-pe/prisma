@@ -1,0 +1,168 @@
+// End-to-End Verification Suite for Prisma (Lexer -> Parser -> Checker/IR -> SPIR-V 1.3 + Disassembler + Apple MSL).
+
+capability filesystem, unsafe
+
+import ..src.lib as prisma
+import std.ffi as ffi
+import std.text as text
+import sys
+
+// On macOS, compile every generated MSL shader live against Apple Silicon's real Metal compiler!
+@link("metal")
+extern "C" {
+    fn MTLCreateSystemDefaultDevice() -> *mut ffi.c_void
+}
+
+@link("objc")
+extern "C" {
+    fn objc_getClass(name: *const i8) -> *mut ffi.c_void
+    fn sel_registerName(name: *const i8) -> *mut ffi.c_void
+    @link_name("objc_msgSend")
+    fn msg_ptr_cstr(obj: *mut ffi.c_void, sel: *mut ffi.c_void, s: *const i8) -> *mut ffi.c_void
+    @link_name("objc_msgSend")
+    fn msg_new_lib(dev: *mut ffi.c_void, sel: *mut ffi.c_void, src: *mut ffi.c_void, opts: *mut ffi.c_void, err_out: *mut *mut ffi.c_void) -> *mut ffi.c_void
+    @link_name("objc_msgSend")
+    fn msg_ptr(obj: *mut ffi.c_void, sel: *mut ffi.c_void) -> *mut ffi.c_void
+    @link_name("objc_msgSend")
+    fn msg_cstr(obj: *mut ffi.c_void, sel: *mut ffi.c_void) -> *const i8
+    @link_name("objc_msgSend")
+    fn msg_void(obj: *mut ffi.c_void, sel: *mut ffi.c_void)
+}
+
+fn validate_msl_on_macos(label: string, msl: string) {
+    if target_is("macos") {
+        unsafe {
+            dev := MTLCreateSystemDefaultDevice()
+            if dev.is_null() {
+                print(f"[warn] no Metal device available on macOS to validate {label}")
+                return
+            }
+            ns_str_cls := objc_getClass(c"NSString".as_ptr())
+            sel_utf8 := sel_registerName(c"stringWithUTF8String:".as_ptr())
+            sel_new_lib := sel_registerName(c"newLibraryWithSource:options:error:".as_ptr())
+            sel_desc := sel_registerName(c"localizedDescription".as_ptr())
+            sel_cstr := sel_registerName(c"UTF8String".as_ptr())
+            sel_rel := sel_registerName(c"release".as_ptr())
+
+            cs := match ffi.CString::new(msl.clone()) {
+                .Ok(c) => c,
+                .Err(_) => { assert(false, f"CString failed for {label}"); return },
+            }
+            ns_src := msg_ptr_cstr(ns_str_cls, sel_utf8, cs.as_c_ptr())
+            mut err_obj: *mut ffi.c_void = ffi.null_mut<ffi.c_void>()
+            lib := msg_new_lib(dev, sel_new_lib, ns_src, ffi.null_mut<ffi.c_void>(), addr_of(&mut err_obj))
+            if lib.is_null() {
+                mut err_msg := "unknown Metal compile error"
+                if !err_obj.is_null() {
+                    ns_desc := msg_ptr(err_obj, sel_desc)
+                    if !ns_desc.is_null() {
+                        raw := msg_cstr(ns_desc, sel_cstr)
+                        if !raw.is_null() {
+                            match ffi.from_cstr_ptr_lossy(raw) {
+                                .Some(s) => { err_msg = s },
+                                .None => {},
+                            }
+                        }
+                    }
+                }
+                print(f"Metal compile FAILED for {label}:\n{err_msg}\n--- MSL ---\n{msl}")
+                msg_void(dev, sel_rel)
+                assert(false, f"Apple Metal rejected MSL for {label}")
+                return
+            }
+            msg_void(lib, sel_rel)
+            msg_void(dev, sel_rel)
+        }
+    }
+}
+
+fn read_example(rel_path: string) -> string {
+    match sys.read_limit(rel_path.clone(), 1_048_576) {
+        .Ok(s) => s,
+        .Err(e) => {
+            print(f"failed to read {rel_path}: {e}")
+            assert(false)
+            ""
+        },
+    }
+}
+
+fn compile_and_check_example(name: string, rel_path: string, expected_entries: i32) {
+    src := read_example(rel_path)
+    compiled := match prisma.compile_all(src) {
+        .Ok(c) => c,
+        .Err(e) => {
+            print(f"prisma.compile_all({name}) failed: {e}")
+            assert(false)
+            return
+        },
+    }
+    assert(i32(compiled.entries.len) == expected_entries, f"{name}: expected {expected_entries} entries, got {compiled.entries.len}")
+    assert(compiled.msl.len > 64, f"{name}: MSL output too short")
+    assert(text.contains(compiled.msl, "#include <metal_stdlib>"))
+
+    for i in 0..i32(compiled.entries.len) {
+        ent := &compiled.entries[i]
+        assert(ent.words.len >= 10, f"{name}::{ent.name}: SPIR-V too short")
+        assert(ent.words[0] == prisma.SPV_MAGIC, f"{name}::{ent.name}: bad SPIR-V magic")
+        assert(ent.words[1] == prisma.SPV_VERSION_1_3, f"{name}::{ent.name}: bad SPIR-V version")
+        assert(ent.bytes.len == ent.words.len * 4)
+
+        dis := match prisma.disassemble_spirv(&ent.words) {
+            .Ok(s) => s,
+            .Err(e) => {
+                print(f"disassemble_spirv({name}::{ent.name}) failed: {e}")
+                assert(false)
+                ""
+            },
+        }
+        assert(text.contains(dis, "OpCapability Shader"))
+        assert(text.contains(dis, "OpEntryPoint"))
+        assert(text.contains(dis, ent.name))
+
+        // Write .spv binary to /tmp for external spirv-val verification
+        spv_path := f"/tmp/prisma_{name}_{ent.name}.spv"
+        _ := sys.write_bytes(spv_path, &ent.bytes)
+    }
+
+    validate_msl_on_macos(name, compiled.msl)
+}
+
+@test
+fn test_example_triangle_end_to_end() {
+    compile_and_check_example("triangle", "examples/triangle.prisma", 2)
+}
+
+@test
+fn test_example_sdf_ui_end_to_end() {
+    compile_and_check_example("sdf_ui", "examples/sdf_ui.prisma", 2)
+}
+
+@test
+fn test_example_glass_blur_end_to_end() {
+    compile_and_check_example("glass_blur", "examples/glass_blur.prisma", 1)
+}
+
+@test
+fn test_example_mesh_pbr_end_to_end() {
+    compile_and_check_example("mesh_pbr", "examples/mesh_pbr.prisma", 2)
+}
+
+@test
+fn test_single_entry_and_error_diagnostics() {
+    src := read_example("examples/triangle.prisma")
+    vs_words := match prisma.compile_spirv(src, "vs_main") {
+        .Ok(w) => w,
+        .Err(e) => { print(f"vs_main failed: {e}"); assert(false); return },
+    }
+    assert(vs_words[0] == prisma.SPV_MAGIC)
+
+    // Missing entry point should return an Err
+    assert(prisma.compile_spirv(src, "nonexistent_fn").is_err())
+
+    // Syntax error should return an Err
+    assert(prisma.compile_msl("fn broken( { }").is_err())
+
+    // Type error should return an Err
+    assert(prisma.compile_spirv("@fragment fn fs() -> @location(0) vec4 { return 42; }", "fs").is_err())
+}

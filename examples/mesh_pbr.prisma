@@ -1,0 +1,65 @@
+// 3D Lit Mesh Shader with Albedo Texture & Specular Highlights — Prisma Shading Language (.prisma)
+// Demonstrates uniform buffers, vertex attributes, sampled textures, and Blinn-Phong / Fresnel lighting.
+
+struct FrameUniforms {
+    mvp: mat4,
+    model: mat4,
+    light_dir: vec4, // xyz: normalized direction toward light, w: light intensity
+    cam_pos: vec4,   // xyz: camera world position, w: specular shininess
+}
+
+struct VsOut {
+    @builtin(position) pos: vec4,
+    @location(0) world_pos: vec3,
+    @location(1) world_normal: vec3,
+    @location(2) uv: vec2,
+}
+
+@binding(0, 0) var<uniform> frame: FrameUniforms;
+@binding(0, 1) var albedo_tex: texture2d;
+@binding(0, 2) var linear_samp: sampler;
+
+@vertex
+fn vs_main(
+    @location(0) pos: vec3,
+    @location(1) normal: vec3,
+    @location(2) uv: vec2,
+) -> VsOut {
+    let clip_pos = frame.mvp * vec4(pos, 1.0);
+    let world_p = (frame.model * vec4(pos, 1.0)).xyz;
+    let world_n = normalize((frame.model * vec4(normal, 0.0)).xyz);
+    return VsOut(clip_pos, world_p, world_n, uv);
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4 {
+    let albedo = sample(albedo_tex, linear_samp, in.uv);
+
+    let n = normalize(in.world_normal);
+    let l = normalize(frame.light_dir.xyz);
+    let v = normalize(frame.cam_pos.xyz - in.world_pos);
+    let h = normalize(l + v);
+
+    let light_intensity = max(frame.light_dir.w, 1.0);
+    let shininess = max(frame.cam_pos.w, 32.0);
+
+    // Direct diffuse + Blinn-Phong specular with Schlick Fresnel term
+    let ndl = max(dot(n, l), 0.0);
+    let ndh = max(dot(n, h), 0.0);
+    let vdh = max(dot(v, h), 0.0);
+
+    let f0 = 0.04;
+    let fresnel = f0 + (1.0 - f0) * pow(1.0 - vdh, 5.0);
+    let spec = pow(ndh, shininess) * fresnel * ndl;
+
+    // Subtle sky-to-ground hemisphere ambient
+    let hemi = n.y * 0.5 + 0.5;
+    let ambient = mix(vec3(0.08, 0.09, 0.11), vec3(0.22, 0.26, 0.34), hemi);
+
+    let lit = albedo.xyz * (ambient + vec3(ndl, ndl, ndl) * light_intensity) +
+              vec3(spec, spec, spec) * light_intensity;
+
+    // Soft Reinhard tone mapping
+    let mapped = lit / (lit + vec3(1.0, 1.0, 1.0));
+    return vec4(mapped, albedo.w);
+}

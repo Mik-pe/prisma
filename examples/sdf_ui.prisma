@@ -1,0 +1,104 @@
+// Stilrent-style SDF Rounded-Rectangle UI Renderer — Prisma Shading Language (.prisma)
+// Instanced quads backed by a read-only storage buffer of rounded rectangles with
+// anti-aliased fill, crisp inner border, and soft drop shadow.
+
+struct Viewport {
+    size: vec2,
+    scale: f32,
+    time: f32,
+}
+
+struct SdfRect {
+    bounds: vec4,        // x, y, width, height (in logical pixels)
+    fill_color: vec4,    // RGBA
+    border_color: vec4,  // RGBA
+    shadow_color: vec4,  // RGBA
+    params: vec4,        // x: corner_radius, y: border_width, z: shadow_blur, w: shadow_offset_y
+}
+
+struct VsOut {
+    @builtin(position) pos: vec4,
+    @location(0) pixel_pos: vec2,
+    @flat @location(1) rect_idx: u32,
+}
+
+@push var push: Viewport;
+@binding(0, 0) var<storage, read> rects: []SdfRect;
+
+fn sd_rounded_box(p: vec2, b: vec2, r: f32) -> f32 {
+    let q = abs(p) - b + vec2(r, r);
+    return min(max(q.x, q.y), 0.0) + length(max(q, vec2(0.0, 0.0))) - r;
+}
+
+@vertex
+fn vs_main(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) iid: u32,
+) -> VsOut {
+    let rect = rects[iid];
+    let pad = rect.params.z + abs(rect.params.w) + 2.0;
+
+    let min_p = rect.bounds.xy - vec2(pad, pad);
+    let max_p = rect.bounds.xy + rect.bounds.zw + vec2(pad, pad);
+
+    var corner: vec2 = vec2(0.0, 0.0);
+    if vid == 0u {
+        corner = vec2(min_p.x, min_p.y);
+    } else if vid == 1u {
+        corner = vec2(max_p.x, min_p.y);
+    } else if vid == 2u {
+        corner = vec2(min_p.x, max_p.y);
+    } else if vid == 3u {
+        corner = vec2(max_p.x, min_p.y);
+    } else if vid == 4u {
+        corner = vec2(max_p.x, max_p.y);
+    } else {
+        corner = vec2(min_p.x, max_p.y);
+    }
+
+    let ndc_x = (corner.x / push.size.x) * 2.0 - 1.0;
+    let ndc_y = 1.0 - (corner.y / push.size.y) * 2.0;
+
+    return VsOut(vec4(ndc_x, ndc_y, 0.0, 1.0), corner, iid);
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4 {
+    let rect = rects[in.rect_idx];
+    let half_size = rect.bounds.zw * 0.5;
+    let center = rect.bounds.xy + half_size;
+    let local_p = in.pixel_pos - center;
+
+    let radius = min(rect.params.x, min(half_size.x, half_size.y));
+    let border_w = rect.params.y;
+    let shadow_blur = max(rect.params.z, 0.5);
+    let shadow_offset = vec2(0.0, rect.params.w);
+
+    // Anti-aliased shape distance
+    let aa = max(0.5 / max(push.scale, 1.0), 0.5);
+    let dist = sd_rounded_box(local_p, half_size, radius);
+    let fill_alpha = 1.0 - smoothstep(-aa, aa, dist);
+
+    // Soft drop shadow behind the rectangle
+    let shadow_dist = sd_rounded_box(local_p - shadow_offset, half_size, radius);
+    let shadow_mask = 1.0 - smoothstep(-shadow_blur, shadow_blur, shadow_dist);
+    let shadow_a = rect.shadow_color.w * shadow_mask;
+
+    // Crisp inner border
+    let inner_alpha = 1.0 - smoothstep(-aa, aa, dist + border_w);
+    let border_mask = clamp(fill_alpha - inner_alpha, 0.0, 1.0);
+
+    // Blend fill and border inside the shape
+    let border_a = rect.border_color.w * border_mask;
+    let body_rgb = mix(rect.fill_color.xyz, rect.border_color.xyz, border_a);
+    let body_a = clamp(rect.fill_color.w * fill_alpha + border_a * (1.0 - rect.fill_color.w * fill_alpha), 0.0, 1.0);
+
+    // Composite shape over drop shadow (premultiplied-friendly Porter-Duff over)
+    let out_a = body_a + shadow_a * (1.0 - body_a);
+    if out_a <= 0.0001 {
+        discard;
+    }
+
+    let out_rgb = (body_rgb * body_a + rect.shadow_color.xyz * shadow_a * (1.0 - body_a)) / out_a;
+    return vec4(out_rgb, out_a);
+}

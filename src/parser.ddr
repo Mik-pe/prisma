@@ -1,0 +1,1325 @@
+// Recursive-descent Parser for the Prisma Shading Language (.prisma).
+
+import .token as tok
+import .ast as ast
+import .lexer as lexer
+
+struct Parser {
+    tokens: []tok.Token,
+    pos: i32,
+    prog: ast.Program,
+}
+
+fn clone_span(s: &tok.Span) -> tok.Span {
+    tok.Span {
+        start: s.start,
+        end: s.end,
+        line: s.line,
+        col: s.col,
+    }
+}
+
+fn pow10(exp: i32) -> f64 {
+    mut res: f64 = 1.0
+    mut base: f64 = 10.0
+    mut e := exp
+    while e > 0 {
+        if e % 2 != 0 {
+            res *= base
+        }
+        base *= base
+        e = e / 2
+    }
+    res
+}
+
+fn hex_val(ch: u8) -> u64 {
+    if ch >= b'0' && ch <= b'9' {
+        return u64(ch - b'0')
+    }
+    if ch >= b'a' && ch <= b'f' {
+        return u64(ch - b'a') + 10
+    }
+    u64(ch - b'A') + 10
+}
+
+fn parse_int_literal(text: &string, span: &tok.Span) -> Result<(i64, bool), string> {
+    bs := text.as_str().as_bytes()
+    mut end := i32(bs.len)
+    mut is_unsigned := false
+    if end > 0 && (bs[end - 1] == b'u' || bs[end - 1] == b'U') {
+        is_unsigned = true
+        end -= 1
+    }
+    if end == 0 {
+        return .Err(f"{span.line}:{span.col}: invalid integer literal '{text}'")
+    }
+
+    mut acc: u64 = 0
+    if end >= 2 && bs[0] == b'0' && (bs[1] == b'x' || bs[1] == b'X') {
+        mut i := 2
+        if i >= end {
+            return .Err(f"{span.line}:{span.col}: invalid hex integer literal '{text}'")
+        }
+        while i < end {
+            acc = acc * 16 + hex_val(bs[i])
+            i += 1
+        }
+    } else {
+        mut i := 0
+        while i < end {
+            acc = acc * 10 + u64(bs[i] - b'0')
+            i += 1
+        }
+    }
+
+    pair := (i64(acc), is_unsigned)
+    .Ok(pair)
+}
+
+fn parse_float_literal(text: &string, span: &tok.Span) -> Result<f64, string> {
+    bs := text.as_str().as_bytes()
+    mut end := i32(bs.len)
+    if end > 0 && (bs[end - 1] == b'f' || bs[end - 1] == b'F') {
+        end -= 1
+    }
+    if end == 0 {
+        return .Err(f"{span.line}:{span.col}: invalid float literal '{text}'")
+    }
+
+    mut i := 0
+    mut int_part: f64 = 0.0
+    while i < end && bs[i] >= b'0' && bs[i] <= b'9' {
+        int_part = int_part * 10.0 + f64(bs[i] - b'0')
+        i += 1
+    }
+
+    mut frac_part: f64 = 0.0
+    mut frac_digits: i32 = 0
+    if i < end && bs[i] == b'.' {
+        i += 1
+        while i < end && bs[i] >= b'0' && bs[i] <= b'9' {
+            if frac_digits < 18 {
+                frac_part = frac_part * 10.0 + f64(bs[i] - b'0')
+                frac_digits += 1
+            }
+            i += 1
+        }
+    }
+
+    mut val: f64 = int_part
+    if frac_digits > 0 {
+        val += frac_part / pow10(frac_digits)
+    }
+
+    if i < end && (bs[i] == b'e' || bs[i] == b'E') {
+        i += 1
+        mut esign: i32 = 1
+        if i < end && bs[i] == b'-' {
+            esign = -1
+            i += 1
+        } else if i < end && bs[i] == b'+' {
+            i += 1
+        }
+        mut exp: i32 = 0
+        while i < end && bs[i] >= b'0' && bs[i] <= b'9' {
+            exp = exp * 10 + i32(bs[i] - b'0')
+            i += 1
+        }
+        if esign >= 0 {
+            val *= pow10(exp)
+        } else {
+            val /= pow10(exp)
+        }
+    }
+
+    .Ok(val)
+}
+
+fn builtin_from_name(name: &string) -> Option<ast.BuiltinKind> {
+    s := name.as_str()
+    if s == "position" { return .Some(.Position) }
+    if s == "vertex_index" { return .Some(.VertexIndex) }
+    if s == "instance_index" { return .Some(.InstanceIndex) }
+    if s == "frag_coord" { return .Some(.FragCoord) }
+    if s == "front_facing" { return .Some(.FrontFacing) }
+    if s == "global_invocation_id" { return .Some(.GlobalInvocationId) }
+    if s == "local_invocation_id" { return .Some(.LocalInvocationId) }
+    if s == "workgroup_id" { return .Some(.WorkgroupId) }
+    if s == "num_workgroups" { return .Some(.NumWorkgroups) }
+    .None
+}
+
+impl Parser {
+    fn new(move tokens: []tok.Token) -> Self {
+        Self {
+            tokens: move tokens,
+            pos: 0,
+            prog: ast.Program::empty(),
+        }
+    }
+
+    fn peek_kind(&self) -> tok.TokenKind {
+        self.tokens[self.pos].kind
+    }
+
+    fn peek_span(&self) -> tok.Span {
+        clone_span(&self.tokens[self.pos].span)
+    }
+
+    fn peek_text(&self) -> string {
+        self.tokens[self.pos].text.clone()
+    }
+
+    fn check(&self, kind: tok.TokenKind) -> bool {
+        self.peek_kind() == kind
+    }
+
+    fn advance(&mut self) {
+        if self.pos + 1 < i32(self.tokens.len) {
+            self.pos += 1
+        }
+    }
+
+    fn match_kind(&mut self, kind: tok.TokenKind) -> bool {
+        if self.check(kind) {
+            self.advance()
+            return true
+        }
+        false
+    }
+
+    fn err_here(&self, msg: string) -> string {
+        sp := self.peek_span()
+        f"{sp.line}:{sp.col}: {msg}"
+    }
+
+    fn expect(&mut self, kind: tok.TokenKind, msg: string) -> Result<tok.Span, string> {
+        if self.check(kind) {
+            sp := self.peek_span()
+            self.advance()
+            return .Ok(sp)
+        }
+        got := self.peek_text()
+        sp := self.peek_span()
+        if self.check(.Eof) {
+            return .Err(f"{sp.line}:{sp.col}: {msg}, found end of file")
+        }
+        .Err(f"{sp.line}:{sp.col}: {msg}, found '{got}'")
+    }
+
+    fn expect_ident(&mut self, msg: string) -> Result<string, string> {
+        if self.check(.Ident) {
+            name := self.peek_text()
+            self.advance()
+            return .Ok(name)
+        }
+        got := self.peek_text()
+        sp := self.peek_span()
+        if self.check(.Eof) {
+            return .Err(f"{sp.line}:{sp.col}: {msg}, found end of file")
+        }
+        .Err(f"{sp.line}:{sp.col}: {msg}, found '{got}'")
+    }
+
+    fn expect_int_i32(&mut self, msg: string) -> Result<i32, string> {
+        if !self.check(.IntLit) {
+            got := self.peek_text()
+            sp := self.peek_span()
+            return .Err(f"{sp.line}:{sp.col}: {msg}, found '{got}'")
+        }
+        txt := self.peek_text()
+        sp := self.peek_span()
+        self.advance()
+        (val, _) := parse_int_literal(&txt, &sp)?
+        .Ok(i32(val))
+    }
+
+    // -----------------------------------------------------------------------
+    // Program & Top-Level Declarations
+    // -----------------------------------------------------------------------
+
+    fn parse_program(&mut self) -> Result<(), string> {
+        while !self.check(.Eof) {
+            if self.match_kind(.Semicolon) {
+                continue
+            }
+            if self.check(.KwStruct) {
+                self.parse_struct_decl()?
+            } else if self.check(.KwConst) {
+                self.parse_const_decl()?
+            } else if self.check(.KwFn) {
+                self.parse_func_decl(false, .Vertex, 1, 1, 1, self.peek_span())?
+            } else if self.check(.At) {
+                self.parse_attributed_top_level()?
+            } else {
+                got := self.peek_text()
+                return .Err(self.err_here(f"unexpected token '{got}' at top level"))
+            }
+        }
+        .Ok(())
+    }
+
+    fn parse_attributed_top_level(&mut self) -> Result<(), string> {
+        start_span := self.peek_span()
+        self.advance() // consume '@'
+        attr_span := self.peek_span()
+        attr_name := self.expect_ident("expected attribute name after '@'")?
+        s := attr_name.as_str()
+
+        if s == "push" {
+            return self.parse_push_var(start_span)
+        }
+        if s == "binding" {
+            return self.parse_binding_var(start_span)
+        }
+        if s == "vertex" {
+            return self.parse_func_decl(true, .Vertex, 1, 1, 1, start_span)
+        }
+        if s == "fragment" {
+            return self.parse_func_decl(true, .Fragment, 1, 1, 1, start_span)
+        }
+        if s == "compute" {
+            self.expect(.LParen, "expected '(' after '@compute'")?
+            wx := self.expect_int_i32("expected workgroup X size")?
+            mut wy: i32 = 1
+            mut wz: i32 = 1
+            if self.match_kind(.Comma) {
+                if !self.check(.RParen) {
+                    wy = self.expect_int_i32("expected workgroup Y size")?
+                    if self.match_kind(.Comma) {
+                        if !self.check(.RParen) {
+                            wz = self.expect_int_i32("expected workgroup Z size")?
+                            self.match_kind(.Comma)
+                        }
+                    }
+                }
+            }
+            self.expect(.RParen, "expected ')' after @compute workgroup size")?
+            if wx <= 0 || wy <= 0 || wz <= 0 {
+                return .Err(f"{attr_span.line}:{attr_span.col}: @compute workgroup dimensions must be > 0")
+            }
+            return self.parse_func_decl(true, .Compute, wx, wy, wz, start_span)
+        }
+
+        .Err(f"{attr_span.line}:{attr_span.col}: unknown top-level attribute '@{attr_name}'")
+    }
+
+    fn parse_push_var(&mut self, start_span: tok.Span) -> Result<(), string> {
+        self.expect(.KwVar, "expected 'var' after '@push'")?
+        name := self.expect_ident("expected variable name after '@push var'")?
+        self.expect(.Colon, "expected ':' after push constant variable name")?
+        ty := self.parse_type_expr()?
+        self.match_kind(.Semicolon)
+        g := ast.GlobalVarDecl {
+            name: name,
+            storage: .Push,
+            set: 0,
+            binding: 0,
+            type_expr: ty,
+            span: start_span,
+        }
+        self.prog.globals.push(move g)
+        .Ok(())
+    }
+
+    fn parse_binding_var(&mut self, start_span: tok.Span) -> Result<(), string> {
+        self.expect(.LParen, "expected '(' after '@binding'")?
+        set_idx := self.expect_int_i32("expected descriptor set index")?
+        self.expect(.Comma, "expected ',' between set and binding indices")?
+        bind_idx := self.expect_int_i32("expected binding index")?
+        self.expect(.RParen, "expected ')' after @binding arguments")?
+
+        self.expect(.KwVar, "expected 'var' after '@binding(...)'")?
+
+        mut has_qual := false
+        mut storage := ast.StorageClass.Uniform
+        if self.match_kind(.Lt) {
+            has_qual = true
+            q1_span := self.peek_span()
+            q1 := self.expect_ident("expected storage qualifier inside 'var<...>'")?
+            q1s := q1.as_str()
+            if q1s == "uniform" {
+                storage = .Uniform
+            } else if q1s == "storage" {
+                if self.match_kind(.Comma) {
+                    q2_span := self.peek_span()
+                    q2 := self.expect_ident("expected access mode ('read' or 'read_write') after 'storage,'")?
+                    q2s := q2.as_str()
+                    if q2s == "read" {
+                        storage = .StorageRead
+                    } else if q2s == "read_write" {
+                        storage = .StorageReadWrite
+                    } else {
+                        return .Err(f"{q2_span.line}:{q2_span.col}: unknown storage access mode '{q2}'")
+                    }
+                } else {
+                    storage = .StorageRead
+                }
+            } else if q1s == "read" {
+                storage = .StorageTexRead
+            } else if q1s == "write" {
+                storage = .StorageTexWrite
+            } else if q1s == "read_write" {
+                storage = .StorageTexReadWrite
+            } else {
+                return .Err(f"{q1_span.line}:{q1_span.col}: unknown storage qualifier '{q1}'")
+            }
+            self.expect(.Gt, "expected '>' to close storage qualifier")?
+        }
+
+        name := self.expect_ident("expected global variable name")?
+        self.expect(.Colon, "expected ':' after global variable name")?
+        ty := self.parse_type_expr()?
+        self.match_kind(.Semicolon)
+
+        if !has_qual {
+            te := &self.prog.type_exprs[ty]
+            if te.kind == .Named && te.name == "texture2d" {
+                storage = .Texture
+            } else if te.kind == .Named && te.name == "sampler" {
+                storage = .Sampler
+            } else if te.kind == .Named && te.name == "storage_tex2d" {
+                storage = .StorageTexReadWrite
+            } else {
+                return .Err(f"{start_span.line}:{start_span.col}: global '{name}' requires storage qualifier (e.g. var<uniform> or var<storage, read>)")
+            }
+        }
+
+        g := ast.GlobalVarDecl {
+            name: name,
+            storage: storage,
+            set: set_idx,
+            binding: bind_idx,
+            type_expr: ty,
+            span: start_span,
+        }
+        self.prog.globals.push(move g)
+        .Ok(())
+    }
+
+    fn parse_struct_decl(&mut self) -> Result<(), string> {
+        start_span := self.peek_span()
+        self.advance() // consume 'struct'
+        name := self.expect_ident("expected struct name")?
+        self.expect(.LBrace, "expected '{' after struct name")?
+
+        mut fields: []ast.StructFieldDecl = []
+        while !self.check(.RBrace) && !self.check(.Eof) {
+            io := self.parse_io_attrs()?
+            fspan := self.peek_span()
+            fname := self.expect_ident("expected struct field name")?
+            self.expect(.Colon, "expected ':' after struct field name")?
+            fty := self.parse_type_expr()?
+            field := ast.StructFieldDecl {
+                name: fname,
+                type_expr: fty,
+                io: move io,
+                span: fspan,
+            }
+            fields.push(move field)
+            if self.check(.Comma) || self.check(.Semicolon) {
+                self.advance()
+            }
+        }
+
+        self.expect(.RBrace, "expected '}' to close struct declaration")?
+        self.match_kind(.Semicolon)
+        sd := ast.StructDecl {
+            name: name,
+            fields: move fields,
+            span: start_span,
+        }
+        self.prog.structs.push(move sd)
+        .Ok(())
+    }
+
+    fn parse_const_decl(&mut self) -> Result<(), string> {
+        start_span := self.peek_span()
+        self.advance() // consume 'const'
+        name := self.expect_ident("expected constant name")?
+        self.expect(.Colon, "expected ':' after constant name")?
+        ty := self.parse_type_expr()?
+        self.expect(.Eq, "expected '=' in const declaration")?
+        val := self.parse_expr()?
+        self.match_kind(.Semicolon)
+        cd := ast.ConstDecl {
+            name: name,
+            type_expr: ty,
+            value: val,
+            span: start_span,
+        }
+        self.prog.consts.push(move cd)
+        .Ok(())
+    }
+
+    fn parse_func_decl(
+        &mut self,
+        is_entry: bool,
+        stage: ast.Stage,
+        wx: i32,
+        wy: i32,
+        wz: i32,
+        start_span: tok.Span,
+    ) -> Result<(), string> {
+        self.expect(.KwFn, "expected 'fn'")?
+        name := self.expect_ident("expected function name")?
+        self.expect(.LParen, "expected '(' after function name")?
+
+        mut params: []ast.ParamDecl = []
+        while !self.check(.RParen) && !self.check(.Eof) {
+            io := self.parse_io_attrs()?
+            pspan := self.peek_span()
+            pname := self.expect_ident("expected parameter name")?
+            self.expect(.Colon, "expected ':' after parameter name")?
+            pty := self.parse_type_expr()?
+            p := ast.ParamDecl {
+                name: pname,
+                type_expr: pty,
+                io: move io,
+                span: pspan,
+            }
+            params.push(move p)
+            if !self.match_kind(.Comma) {
+                break
+            }
+        }
+        self.expect(.RParen, "expected ')' after parameter list")?
+
+        mut ret_type := ast.INVALID_ID
+        mut ret_io := ast.IoAttr::empty()
+        if self.match_kind(.Arrow) {
+            ret_io = self.parse_io_attrs()?
+            ret_type = self.parse_type_expr()?
+        }
+
+        body := self.parse_block()?
+        fd := ast.FuncDecl {
+            name: name,
+            is_entry: is_entry,
+            stage: stage,
+            workgroup_x: wx,
+            workgroup_y: wy,
+            workgroup_z: wz,
+            params: move params,
+            ret_type: ret_type,
+            ret_io: move ret_io,
+            body: body,
+            span: start_span,
+        }
+        self.prog.funcs.push(move fd)
+        .Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // IO Attributes: @location(N), @builtin(name), @flat
+    // -----------------------------------------------------------------------
+
+    fn parse_io_attrs(&mut self) -> Result<ast.IoAttr, string> {
+        mut io := ast.IoAttr::empty()
+        while self.check(.At) {
+            self.advance() // consume '@'
+            attr_span := self.peek_span()
+            attr_name := self.expect_ident("expected attribute name after '@'")?
+            s := attr_name.as_str()
+            if s == "location" {
+                self.expect(.LParen, "expected '(' after '@location'")?
+                loc := self.expect_int_i32("expected integer location index")?
+                self.expect(.RParen, "expected ')' after location index")?
+                io.has_location = true
+                io.location = loc
+            } else if s == "builtin" {
+                self.expect(.LParen, "expected '(' after '@builtin'")?
+                bspan := self.peek_span()
+                bname := self.expect_ident("expected builtin identifier")?
+                self.expect(.RParen, "expected ')' after builtin name")?
+                bk := match builtin_from_name(&bname) {
+                    .Some(k) => k,
+                    .None => {
+                        return .Err(f"{bspan.line}:{bspan.col}: unknown builtin '{bname}'")
+                    },
+                }
+                io.builtin = bk
+            } else if s == "flat" {
+                io.flat = true
+            } else {
+                return .Err(f"{attr_span.line}:{attr_span.col}: unknown IO attribute '@{attr_name}'")
+            }
+        }
+        .Ok(move io)
+    }
+
+    // -----------------------------------------------------------------------
+    // Type Expressions: Name, [T; N], []T
+    // -----------------------------------------------------------------------
+
+    fn parse_type_expr(&mut self) -> Result<ast.TypeExprId, string> {
+        sp := self.peek_span()
+        if self.match_kind(.LBracket) {
+            if self.match_kind(.RBracket) {
+                elem := self.parse_type_expr()?
+                te := ast.TypeExpr {
+                    kind: .RuntimeArray,
+                    name: "",
+                    elem: elem,
+                    array_len: 0,
+                    span: sp,
+                }
+                id := self.prog.add_type_expr(move te)
+                return .Ok(id)
+            }
+            elem := self.parse_type_expr()?
+            self.expect(.Semicolon, "expected ';' in fixed-size array type '[T; N]'")?
+            arr_len := self.expect_int_i32("expected integer array length")?
+            if arr_len <= 0 {
+                return .Err(f"{sp.line}:{sp.col}: fixed array length must be > 0")
+            }
+            self.expect(.RBracket, "expected ']' to close array type")?
+            te := ast.TypeExpr {
+                kind: .FixedArray,
+                name: "",
+                elem: elem,
+                array_len: arr_len,
+                span: sp,
+            }
+            id := self.prog.add_type_expr(move te)
+            return .Ok(id)
+        }
+
+        if self.check(.Ident) {
+            name := self.peek_text()
+            self.advance()
+            te := ast.TypeExpr {
+                kind: .Named,
+                name: name,
+                elem: ast.INVALID_ID,
+                array_len: 0,
+                span: sp,
+            }
+            id := self.prog.add_type_expr(move te)
+            return .Ok(id)
+        }
+
+        got := self.peek_text()
+        .Err(f"{sp.line}:{sp.col}: expected type expression, found '{got}'")
+    }
+
+    // -----------------------------------------------------------------------
+    // Statements
+    // -----------------------------------------------------------------------
+
+    fn parse_block(&mut self) -> Result<ast.StmtId, string> {
+        sp := self.expect(.LBrace, "expected '{'")?
+        mut stmts: []ast.StmtId = []
+        while !self.check(.RBrace) && !self.check(.Eof) {
+            if self.match_kind(.Semicolon) {
+                continue
+            }
+            sid := self.parse_stmt()?
+            stmts.push(sid)
+        }
+        self.expect(.RBrace, "expected '}'")?
+        mut s := ast.Stmt::empty(.Block, sp)
+        s.stmts = move stmts
+        id := self.prog.add_stmt(move s)
+        .Ok(id)
+    }
+
+    fn parse_stmt(&mut self) -> Result<ast.StmtId, string> {
+        k := self.peek_kind()
+        if k == .LBrace {
+            return self.parse_block()
+        }
+        if k == .KwLet || k == .KwVar {
+            return self.parse_var_decl(true)
+        }
+        if k == .KwIf {
+            return self.parse_if_stmt()
+        }
+        if k == .KwWhile {
+            return self.parse_while_stmt()
+        }
+        if k == .KwFor {
+            return self.parse_for_stmt()
+        }
+        if k == .KwReturn {
+            return self.parse_return_stmt()
+        }
+        if k == .KwBreak {
+            sp := self.peek_span()
+            self.advance()
+            self.match_kind(.Semicolon)
+            s := ast.Stmt::empty(.Break, sp)
+            id := self.prog.add_stmt(move s)
+            return .Ok(id)
+        }
+        if k == .KwContinue {
+            sp := self.peek_span()
+            self.advance()
+            self.match_kind(.Semicolon)
+            s := ast.Stmt::empty(.Continue, sp)
+            id := self.prog.add_stmt(move s)
+            return .Ok(id)
+        }
+        if k == .KwDiscard {
+            sp := self.peek_span()
+            self.advance()
+            self.match_kind(.Semicolon)
+            s := ast.Stmt::empty(.Discard, sp)
+            id := self.prog.add_stmt(move s)
+            return .Ok(id)
+        }
+        self.parse_assign_or_expr_stmt(true)
+    }
+
+    fn parse_var_decl(&mut self, consume_semi: bool) -> Result<ast.StmtId, string> {
+        sp := self.peek_span()
+        is_mut := self.check(.KwVar)
+        self.advance() // consume 'let' or 'var'
+
+        name := self.expect_ident("expected variable name")?
+        mut ty := ast.INVALID_ID
+        if self.match_kind(.Colon) {
+            ty = self.parse_type_expr()?
+        }
+
+        mut init_expr := ast.INVALID_ID
+        if self.match_kind(.Eq) {
+            init_expr = self.parse_expr()?
+        } else if !is_mut {
+            return .Err(self.err_here("expected '=' initializer in 'let' declaration"))
+        } else if ty == ast.INVALID_ID {
+            return .Err(self.err_here("'var' declaration requires a type annotation or '=' initializer"))
+        }
+
+        if consume_semi {
+            self.match_kind(.Semicolon)
+        }
+
+        mut s := ast.Stmt::empty(.VarDecl, sp)
+        s.name = name
+        s.is_mut = is_mut
+        s.type_expr = ty
+        s.expr = init_expr
+        id := self.prog.add_stmt(move s)
+        .Ok(id)
+    }
+
+    fn parse_if_stmt(&mut self) -> Result<ast.StmtId, string> {
+        sp := self.peek_span()
+        self.advance() // consume 'if'
+        cond := self.parse_expr()?
+        then_stmt := self.parse_block()?
+        mut else_stmt := ast.INVALID_ID
+        if self.match_kind(.KwElse) {
+            if self.check(.KwIf) {
+                else_stmt = self.parse_if_stmt()?
+            } else {
+                else_stmt = self.parse_block()?
+            }
+        }
+        mut s := ast.Stmt::empty(.If, sp)
+        s.expr = cond
+        s.then_stmt = then_stmt
+        s.else_stmt = else_stmt
+        id := self.prog.add_stmt(move s)
+        .Ok(id)
+    }
+
+    fn parse_while_stmt(&mut self) -> Result<ast.StmtId, string> {
+        sp := self.peek_span()
+        self.advance() // consume 'while'
+        cond := self.parse_expr()?
+        body := self.parse_block()?
+        mut s := ast.Stmt::empty(.While, sp)
+        s.expr = cond
+        s.then_stmt = body
+        id := self.prog.add_stmt(move s)
+        .Ok(id)
+    }
+
+    fn parse_for_stmt(&mut self) -> Result<ast.StmtId, string> {
+        sp := self.peek_span()
+        self.advance() // consume 'for'
+
+        has_paren := self.match_kind(.LParen)
+
+        mut init_stmt := ast.INVALID_ID
+        if !self.check(.Semicolon) {
+            if self.check(.KwLet) || self.check(.KwVar) {
+                init_stmt = self.parse_var_decl(false)?
+            } else {
+                init_stmt = self.parse_assign_or_expr_stmt(false)?
+            }
+        }
+        self.expect(.Semicolon, "expected ';' after for-loop initializer")?
+
+        mut cond_expr := ast.INVALID_ID
+        if !self.check(.Semicolon) {
+            cond_expr = self.parse_expr()?
+        }
+        self.expect(.Semicolon, "expected ';' after for-loop condition")?
+
+        mut step_stmt := ast.INVALID_ID
+        step_done := if has_paren { self.check(.RParen) } else { self.check(.LBrace) }
+        if !step_done {
+            step_stmt = self.parse_assign_or_expr_stmt(false)?
+        }
+
+        if has_paren {
+            self.expect(.RParen, "expected ')' after for-loop header")?
+        }
+
+        body := self.parse_block()?
+        mut s := ast.Stmt::empty(.For, sp)
+        s.init_stmt = init_stmt
+        s.expr = cond_expr
+        s.step_stmt = step_stmt
+        s.then_stmt = body
+        id := self.prog.add_stmt(move s)
+        .Ok(id)
+    }
+
+    fn parse_return_stmt(&mut self) -> Result<ast.StmtId, string> {
+        sp := self.peek_span()
+        self.advance() // consume 'return'
+        mut val := ast.INVALID_ID
+        k := self.peek_kind()
+        is_void_ret := k == .Semicolon || k == .RBrace || k == .Eof ||
+            k == .KwLet || k == .KwVar || k == .KwIf || k == .KwWhile ||
+            k == .KwFor || k == .KwReturn || k == .KwBreak ||
+            k == .KwContinue || k == .KwDiscard
+        if !is_void_ret {
+            val = self.parse_expr()?
+        }
+        self.match_kind(.Semicolon)
+        mut s := ast.Stmt::empty(.Return, sp)
+        s.expr = val
+        id := self.prog.add_stmt(move s)
+        .Ok(id)
+    }
+
+    fn parse_assign_or_expr_stmt(&mut self, consume_semi: bool) -> Result<ast.StmtId, string> {
+        sp := self.peek_span()
+        lhs := self.parse_expr()?
+        k := self.peek_kind()
+        if k == .Eq || k == .PlusEq || k == .MinusEq || k == .StarEq || k == .SlashEq {
+            op := if k == .Eq {
+                ast.AssignOp.Assign
+            } else if k == .PlusEq {
+                ast.AssignOp.AddAssign
+            } else if k == .MinusEq {
+                ast.AssignOp.SubAssign
+            } else if k == .StarEq {
+                ast.AssignOp.MulAssign
+            } else {
+                ast.AssignOp.DivAssign
+            }
+            self.advance()
+            rhs := self.parse_expr()?
+            if consume_semi {
+                self.match_kind(.Semicolon)
+            }
+            mut s := ast.Stmt::empty(.Assign, sp)
+            s.target_expr = lhs
+            s.assign_op = op
+            s.expr = rhs
+            id := self.prog.add_stmt(move s)
+            return .Ok(id)
+        }
+
+        if consume_semi {
+            self.match_kind(.Semicolon)
+        }
+        mut s := ast.Stmt::empty(.ExprStmt, sp)
+        s.expr = lhs
+        id := self.prog.add_stmt(move s)
+        .Ok(id)
+    }
+
+    // -----------------------------------------------------------------------
+    // Expressions (C / WGSL Precedence)
+    // -----------------------------------------------------------------------
+
+    fn parse_expr(&mut self) -> Result<ast.ExprId, string> {
+        self.parse_log_or()
+    }
+
+    fn make_binary(&mut self, op: ast.BinaryOp, lhs: ast.ExprId, rhs: ast.ExprId, sp: tok.Span) -> ast.ExprId {
+        mut e := ast.Expr::empty(.Binary, sp)
+        e.bin_op = op
+        e.lhs = lhs
+        e.rhs = rhs
+        self.prog.add_expr(move e)
+    }
+
+    fn parse_log_or(&mut self) -> Result<ast.ExprId, string> {
+        mut lhs := self.parse_log_and()?
+        while self.check(.OrOr) {
+            sp := self.peek_span()
+            self.advance()
+            rhs := self.parse_log_and()?
+            lhs = self.make_binary(.LogOr, lhs, rhs, sp)
+        }
+        .Ok(lhs)
+    }
+
+    fn parse_log_and(&mut self) -> Result<ast.ExprId, string> {
+        mut lhs := self.parse_bit_or()?
+        while self.check(.AndAnd) {
+            sp := self.peek_span()
+            self.advance()
+            rhs := self.parse_bit_or()?
+            lhs = self.make_binary(.LogAnd, lhs, rhs, sp)
+        }
+        .Ok(lhs)
+    }
+
+    fn parse_bit_or(&mut self) -> Result<ast.ExprId, string> {
+        mut lhs := self.parse_bit_xor()?
+        while self.check(.Pipe) {
+            sp := self.peek_span()
+            self.advance()
+            rhs := self.parse_bit_xor()?
+            lhs = self.make_binary(.BitOr, lhs, rhs, sp)
+        }
+        .Ok(lhs)
+    }
+
+    fn parse_bit_xor(&mut self) -> Result<ast.ExprId, string> {
+        mut lhs := self.parse_bit_and()?
+        while self.check(.Caret) {
+            sp := self.peek_span()
+            self.advance()
+            rhs := self.parse_bit_and()?
+            lhs = self.make_binary(.BitXor, lhs, rhs, sp)
+        }
+        .Ok(lhs)
+    }
+
+    fn parse_bit_and(&mut self) -> Result<ast.ExprId, string> {
+        mut lhs := self.parse_equality()?
+        while self.check(.Amp) {
+            sp := self.peek_span()
+            self.advance()
+            rhs := self.parse_equality()?
+            lhs = self.make_binary(.BitAnd, lhs, rhs, sp)
+        }
+        .Ok(lhs)
+    }
+
+    fn parse_equality(&mut self) -> Result<ast.ExprId, string> {
+        mut lhs := self.parse_comparison()?
+        while self.check(.EqEq) || self.check(.NotEq) {
+            sp := self.peek_span()
+            op := if self.check(.EqEq) { ast.BinaryOp.Eq } else { ast.BinaryOp.NotEq }
+            self.advance()
+            rhs := self.parse_comparison()?
+            lhs = self.make_binary(op, lhs, rhs, sp)
+        }
+        .Ok(lhs)
+    }
+
+    fn parse_comparison(&mut self) -> Result<ast.ExprId, string> {
+        mut lhs := self.parse_shift()?
+        while self.check(.Lt) || self.check(.LtEq) || self.check(.Gt) || self.check(.GtEq) {
+            sp := self.peek_span()
+            k := self.peek_kind()
+            op := if k == .Lt {
+                ast.BinaryOp.Lt
+            } else if k == .LtEq {
+                ast.BinaryOp.LtEq
+            } else if k == .Gt {
+                ast.BinaryOp.Gt
+            } else {
+                ast.BinaryOp.GtEq
+            }
+            self.advance()
+            rhs := self.parse_shift()?
+            lhs = self.make_binary(op, lhs, rhs, sp)
+        }
+        .Ok(lhs)
+    }
+
+    fn parse_shift(&mut self) -> Result<ast.ExprId, string> {
+        mut lhs := self.parse_additive()?
+        while self.check(.Shl) || self.check(.Shr) {
+            sp := self.peek_span()
+            op := if self.check(.Shl) { ast.BinaryOp.Shl } else { ast.BinaryOp.Shr }
+            self.advance()
+            rhs := self.parse_additive()?
+            lhs = self.make_binary(op, lhs, rhs, sp)
+        }
+        .Ok(lhs)
+    }
+
+    fn parse_additive(&mut self) -> Result<ast.ExprId, string> {
+        mut lhs := self.parse_multiplicative()?
+        while self.check(.Plus) || self.check(.Minus) {
+            sp := self.peek_span()
+            op := if self.check(.Plus) { ast.BinaryOp.Add } else { ast.BinaryOp.Sub }
+            self.advance()
+            rhs := self.parse_multiplicative()?
+            lhs = self.make_binary(op, lhs, rhs, sp)
+        }
+        .Ok(lhs)
+    }
+
+    fn parse_multiplicative(&mut self) -> Result<ast.ExprId, string> {
+        mut lhs := self.parse_unary()?
+        while self.check(.Star) || self.check(.Slash) || self.check(.Percent) {
+            sp := self.peek_span()
+            k := self.peek_kind()
+            op := if k == .Star {
+                ast.BinaryOp.Mul
+            } else if k == .Slash {
+                ast.BinaryOp.Div
+            } else {
+                ast.BinaryOp.Mod
+            }
+            self.advance()
+            rhs := self.parse_unary()?
+            lhs = self.make_binary(op, lhs, rhs, sp)
+        }
+        .Ok(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Result<ast.ExprId, string> {
+        k := self.peek_kind()
+        if k == .Minus || k == .Bang || k == .Tilde {
+            sp := self.peek_span()
+            op := if k == .Minus {
+                ast.UnaryOp.Neg
+            } else if k == .Bang {
+                ast.UnaryOp.Not
+            } else {
+                ast.UnaryOp.BitNot
+            }
+            self.advance()
+            operand := self.parse_unary()?
+            mut e := ast.Expr::empty(.Unary, sp)
+            e.unary_op = op
+            e.lhs = operand
+            id := self.prog.add_expr(move e)
+            return .Ok(id)
+        }
+        if k == .Plus {
+            self.advance()
+            return self.parse_unary()
+        }
+        self.parse_postfix()
+    }
+
+    fn parse_postfix(&mut self) -> Result<ast.ExprId, string> {
+        mut lhs := self.parse_primary()?
+        while true {
+            if self.check(.Dot) {
+                sp := self.peek_span()
+                self.advance()
+                member := self.expect_ident("expected member or swizzle name after '.'")?
+                mut e := ast.Expr::empty(.Member, sp)
+                e.lhs = lhs
+                e.name = member
+                lhs = self.prog.add_expr(move e)
+            } else if self.check(.LBracket) {
+                sp := self.peek_span()
+                self.advance()
+                idx := self.parse_expr()?
+                self.expect(.RBracket, "expected ']' after index expression")?
+                mut e := ast.Expr::empty(.Index, sp)
+                e.lhs = lhs
+                e.rhs = idx
+                lhs = self.prog.add_expr(move e)
+            } else {
+                break
+            }
+        }
+        .Ok(lhs)
+    }
+
+    fn parse_primary(&mut self) -> Result<ast.ExprId, string> {
+        sp := self.peek_span()
+        k := self.peek_kind()
+
+        if k == .IntLit {
+            txt := self.peek_text()
+            self.advance()
+            (val, is_unsigned) := parse_int_literal(&txt, &sp)?
+            mut e := ast.Expr::empty(.IntLit, sp)
+            e.int_val = val
+            e.is_unsigned = is_unsigned
+            id := self.prog.add_expr(move e)
+            return .Ok(id)
+        }
+
+        if k == .FloatLit {
+            txt := self.peek_text()
+            self.advance()
+            val := parse_float_literal(&txt, &sp)?
+            mut e := ast.Expr::empty(.FloatLit, sp)
+            e.float_val = val
+            id := self.prog.add_expr(move e)
+            return .Ok(id)
+        }
+
+        if k == .KwTrue || k == .KwFalse {
+            bval := k == .KwTrue
+            self.advance()
+            mut e := ast.Expr::empty(.BoolLit, sp)
+            e.bool_val = bval
+            id := self.prog.add_expr(move e)
+            return .Ok(id)
+        }
+
+        if k == .Ident {
+            name := self.peek_text()
+            self.advance()
+            if self.match_kind(.LParen) {
+                mut args: []ast.ExprId = []
+                while !self.check(.RParen) && !self.check(.Eof) {
+                    arg := self.parse_expr()?
+                    args.push(arg)
+                    if !self.match_kind(.Comma) {
+                        break
+                    }
+                }
+                self.expect(.RParen, "expected ')' after function call arguments")?
+                mut e := ast.Expr::empty(.Call, sp)
+                e.name = name
+                e.args = move args
+                id := self.prog.add_expr(move e)
+                return .Ok(id)
+            }
+            mut e := ast.Expr::empty(.Ident, sp)
+            e.name = name
+            id := self.prog.add_expr(move e)
+            return .Ok(id)
+        }
+
+        if k == .LParen {
+            self.advance()
+            inner := self.parse_expr()?
+            self.expect(.RParen, "expected ')' after parenthesized expression")?
+            return .Ok(inner)
+        }
+
+        got := self.peek_text()
+        if k == .Eof {
+            return .Err(f"{sp.line}:{sp.col}: expected expression, found end of file")
+        }
+        .Err(f"{sp.line}:{sp.col}: expected expression, found '{got}'")
+    }
+}
+
+pub fn parse(src: string) -> Result<ast.Program, string> {
+    tokens := lexer.tokenize(src)?
+    mut p := Parser::new(move tokens)
+    p.parse_program()?
+    prog := move p.prog
+    .Ok(move prog)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+@test
+fn test_parse_full_shader() {
+    src := "const PI: f32 = 3.14159265\n" +
+        "const MAX_STEPS: u32 = 64u;\n" +
+        "struct PushData { time: f32, flags: u32, }\n" +
+        "struct VertexOut { @builtin(position) pos: vec4, @location(0) uv: vec2, @flat @location(1) kind: u32 }\n" +
+        "struct Item { pos: vec4; weights: [f32; 4]; }\n" +
+        "@push var pc: PushData\n" +
+        "@binding(0, 0) var<uniform> uniforms: PushData;\n" +
+        "@binding(0, 1) var<storage, read> items_ro: []Item\n" +
+        "@binding(0, 2) var<storage, read_write> items_rw: []Item\n" +
+        "@binding(0, 3) var<storage> items_default: []Item\n" +
+        "@binding(0, 4) var<write> out_img: storage_tex2d\n" +
+        "@binding(0, 5) var<read> in_img: storage_tex2d\n" +
+        "@binding(0, 6) var<read_write> rw_img: storage_tex2d\n" +
+        "@binding(0, 7) var albedo: texture2d\n" +
+        "@binding(0, 8) var linear_smp: sampler\n" +
+        "@binding(0, 9) var plain_stex: storage_tex2d\n" +
+        "fn helper(a: f32, b: f32) -> f32 {\n" +
+        "    let x = a + b * 2.0f - 1e-4\n" +
+        "    var acc: f32 = 0.0\n" +
+        "    for (var i: i32 = 0; i < 4; i += 1) {\n" +
+        "        if i == 2 { continue }\n" +
+        "        acc += x * f32(i)\n" +
+        "    }\n" +
+        "    var j = 0\n" +
+        "    while j < 2 { j += 1; if j > 1 { break } }\n" +
+        "    for var k = 0; k < 2; k += 1 { acc -= 0.5 }\n" +
+        "    return acc\n" +
+        "}\n" +
+        "@vertex\n" +
+        "fn vs_main(@builtin(vertex_index) vid: u32, @location(0) in_pos: vec3) -> VertexOut {\n" +
+        "    let p = vec4(in_pos.xyz, 1.0)\n" +
+        "    let w = items_ro[vid].weights[0]\n" +
+        "    return VertexOut(p, vec2(w, 0.5), vid & 0xFFu)\n" +
+        "}\n" +
+        "@fragment\n" +
+        "fn fs_main(@location(0) uv: vec2, @flat @location(1) kind: u32, @builtin(front_facing) ff: bool,) -> @location(0) vec4 {\n" +
+        "    if !ff { discard }\n" +
+        "    let c = helper(uv.x, uv.y)\n" +
+        "    return vec4(c, c, c, 1.0)\n" +
+        "}\n" +
+        "@compute(8, 8, 1)\n" +
+        "fn cs_main(@builtin(global_invocation_id) gid: uvec3) {\n" +
+        "    if gid.x >= 64u { return }\n" +
+        "    items_rw[gid.x].pos = vec4(1.0, 2.0, 3.0, 4.0)\n" +
+        "}\n" +
+        "@compute(64)\n" +
+        "fn cs_1d(@builtin(local_invocation_id) lid: uvec3) { return }\n" +
+        "@compute(16, 16)\n" +
+        "fn cs_2d(@builtin(workgroup_id) wid: uvec3, @builtin(num_workgroups) nwg: uvec3) {\n" +
+        "    let s = (wid.x << 2u) | (nwg.y >> 1u) ^ (~0u)\n" +
+        "    let ok = (s == 0u || s != 1u) && true\n" +
+        "    if ok { return }\n" +
+        "}\n"
+
+    prog := match parse(src) {
+        .Ok(p) => p,
+        .Err(e) => {
+            assert(false, f"parse failed: {e}")
+            return
+        },
+    }
+
+    assert(prog.consts.len == 2)
+    assert(prog.consts[0].name == "PI")
+    assert(prog.consts[1].name == "MAX_STEPS")
+    c1_val := &prog.exprs[prog.consts[1].value]
+    assert(c1_val.kind == .IntLit && c1_val.int_val == 64 && c1_val.is_unsigned)
+
+    assert(prog.structs.len == 3)
+    assert(prog.structs[1].name == "VertexOut")
+    assert(prog.structs[1].fields.len == 3)
+    assert(prog.structs[1].fields[0].io.builtin == .Position)
+    assert(prog.structs[1].fields[1].io.has_location && prog.structs[1].fields[1].io.location == 0)
+    assert(prog.structs[1].fields[2].io.flat && prog.structs[1].fields[2].io.location == 1)
+
+    // Fixed array in Item.weights
+    w_ty := &prog.type_exprs[prog.structs[2].fields[1].type_expr]
+    assert(w_ty.kind == .FixedArray && w_ty.array_len == 4)
+
+    // Globals storage classes
+    assert(prog.globals.len == 11)
+    assert(prog.globals[0].storage == .Push)
+    assert(prog.globals[1].storage == .Uniform)
+    assert(prog.globals[2].storage == .StorageRead)
+    assert(prog.globals[3].storage == .StorageReadWrite)
+    assert(prog.globals[4].storage == .StorageRead)
+    assert(prog.globals[5].storage == .StorageTexWrite)
+    assert(prog.globals[6].storage == .StorageTexRead)
+    assert(prog.globals[7].storage == .StorageTexReadWrite)
+    assert(prog.globals[8].storage == .Texture)
+    assert(prog.globals[9].storage == .Sampler)
+    assert(prog.globals[10].storage == .StorageTexReadWrite)
+
+    // Functions & entry points
+    assert(prog.funcs.len == 6)
+    assert(!prog.funcs[0].is_entry && prog.funcs[0].name == "helper")
+    assert(prog.funcs[1].is_entry && prog.funcs[1].stage == .Vertex)
+    assert(prog.funcs[2].is_entry && prog.funcs[2].stage == .Fragment)
+    assert(prog.funcs[2].ret_io.has_location && prog.funcs[2].ret_io.location == 0)
+    assert(prog.funcs[3].is_entry && prog.funcs[3].stage == .Compute)
+    assert(prog.funcs[3].workgroup_x == 8 && prog.funcs[3].workgroup_y == 8 && prog.funcs[3].workgroup_z == 1)
+    assert(prog.funcs[4].workgroup_x == 64 && prog.funcs[4].workgroup_y == 1 && prog.funcs[4].workgroup_z == 1)
+    assert(prog.funcs[5].workgroup_x == 16 && prog.funcs[5].workgroup_y == 16 && prog.funcs[5].workgroup_z == 1)
+}
+
+@test
+fn test_parse_precedence() {
+    src := "fn f() -> f32 { return 1.0 + 2.0 * 3.0 - 4.0 / 2.0 }"
+    prog := match parse(src) {
+        .Ok(p) => p,
+        .Err(e) => {
+            assert(false, f"parse failed: {e}")
+            return
+        },
+    }
+    body := &prog.stmts[prog.funcs[0].body]
+    ret_stmt := &prog.stmts[body.stmts[0]]
+    root := &prog.exprs[ret_stmt.expr]
+    // ((1.0 + (2.0 * 3.0)) - (4.0 / 2.0))
+    assert(root.kind == .Binary && root.bin_op == .Sub)
+    left := &prog.exprs[root.lhs]
+    right := &prog.exprs[root.rhs]
+    assert(left.kind == .Binary && left.bin_op == .Add)
+    assert(right.kind == .Binary && right.bin_op == .Div)
+    mul := &prog.exprs[left.rhs]
+    assert(mul.kind == .Binary && mul.bin_op == .Mul)
+}
+
+@test
+fn test_parse_literals_and_control_flow() {
+    src := "// leading comment\n" +
+        "/* multi\nline\ncomment */\n" +
+        "const HEX: u32 = 0xFFFFFFFFu\n" +
+        "const EXP1: f32 = 1e-4\n" +
+        "const EXP2: f32 = 1.5e2\n" +
+        "const DOT: f32 = .5\n" +
+        "@fragment fn f(@builtin(frag_coord) fc: vec4, @builtin(instance_index) ii: u32) -> @location(0) vec4 {\n" +
+        "    var v: f32\n" +
+        "    if fc.x < 0.0 {\n" +
+        "        v = -1.0\n" +
+        "    } else if fc.x > 1.0 {\n" +
+        "        v = 2.0f\n" +
+        "    } else {\n" +
+        "        v = 0.5\n" +
+        "    }\n" +
+        "    for (;;) { break }\n" +
+        "    v *= 2.0\n" +
+        "    v /= 4.0\n" +
+        "    return vec4(v, f32(ii), 0.0, 1.0)\n" +
+        "} // trailing comment without newline"
+
+    prog := match parse(src) {
+        .Ok(p) => p,
+        .Err(e) => {
+            assert(false, f"parse failed: {e}")
+            return
+        },
+    }
+
+    assert(prog.consts.len == 4)
+    c_hex := &prog.exprs[prog.consts[0].value]
+    assert(c_hex.kind == .IntLit && c_hex.int_val == 4294967295 && c_hex.is_unsigned)
+
+    c_e1 := &prog.exprs[prog.consts[1].value]
+    assert(c_e1.kind == .FloatLit && c_e1.float_val > 0.000099 && c_e1.float_val < 0.000101)
+
+    c_e2 := &prog.exprs[prog.consts[2].value]
+    assert(c_e2.kind == .FloatLit && c_e2.float_val > 149.999 && c_e2.float_val < 150.001)
+
+    c_dot := &prog.exprs[prog.consts[3].value]
+    assert(c_dot.kind == .FloatLit && c_dot.float_val > 0.499 && c_dot.float_val < 0.501)
+
+    assert(prog.funcs.len == 1)
+    assert(prog.funcs[0].params[0].io.builtin == .FragCoord)
+    assert(prog.funcs[0].params[1].io.builtin == .InstanceIndex)
+
+    // Empty & comment-only programs
+    empty_prog := match parse("   // only comment") {
+        .Ok(p) => p,
+        .Err(e) => {
+            assert(false, f"empty parse failed: {e}")
+            return
+        },
+    }
+    assert(empty_prog.funcs.len == 0 && empty_prog.structs.len == 0)
+}
+
+@test
+fn test_parse_errors() {
+    assert(parse("struct Bad { x: }").is_err())
+    assert(parse("@binding(0, 0) var bad: MyStruct").is_err())
+    assert(parse("@unknown fn f() {}").is_err())
+    assert(parse("fn f(@builtin(nope) x: u32) {}").is_err())
+    assert(parse("fn f() { let x: f32 }").is_err())
+    assert(parse("fn f() { var x }").is_err())
+    assert(parse("const BAD: u32 = 0x").is_err())
+    assert(parse("const BAD: f32 = 1e").is_err())
+}

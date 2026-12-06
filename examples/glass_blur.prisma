@@ -1,0 +1,49 @@
+// Liquid Glass Separable Gaussian Blur Compute Shader — Prisma Shading Language (.prisma)
+// Run twice (direction = (1, 0) then (0, 1)) for a smooth, energy-preserving backdrop blur.
+
+struct BlurParams {
+    direction: vec2, // (1.0, 0.0) for horizontal pass, (0.0, 1.0) for vertical pass
+    radius: i32,     // tap half-width in pixels (e.g. 6..16)
+    sigma: f32,      // Gaussian standard deviation
+}
+
+@push var push: BlurParams;
+@binding(0, 0) var<read> src_tex: storage_tex2d;
+@binding(0, 1) var<write> dst_tex: storage_tex2d;
+
+@compute(8, 8, 1)
+fn cs_blur(@builtin(global_invocation_id) gid: uvec3) {
+    let dims = tex_size(src_tex);
+    if gid.x >= dims.x || gid.y >= dims.y {
+        return;
+    }
+
+    let max_x = i32(dims.x) - 1;
+    let max_y = i32(dims.y) - 1;
+    let base_x = i32(gid.x);
+    let base_y = i32(gid.y);
+    let step_x = i32(push.direction.x);
+    let step_y = i32(push.direction.y);
+
+    let radius = clamp(push.radius, 1, 32);
+    let sigma = max(push.sigma, 0.5);
+    let inv_two_sigma2 = 0.5 / (sigma * sigma);
+
+    var accum: vec4 = vec4(0.0, 0.0, 0.0, 0.0);
+    var weight_sum: f32 = 0.0;
+
+    for (var i: i32 = -radius; i <= radius; i += 1) {
+        let fi = f32(i);
+        let w = exp(-(fi * fi) * inv_two_sigma2);
+
+        let sx = clamp(base_x + i * step_x, 0, max_x);
+        let sy = clamp(base_y + i * step_y, 0, max_y);
+        let coord = uvec2(u32(sx), u32(sy));
+
+        accum += tex_load(src_tex, coord) * w;
+        weight_sum += w;
+    }
+
+    let result = accum / max(weight_sum, 0.0001);
+    tex_store(dst_tex, gid.xy, result);
+}

@@ -1,0 +1,170 @@
+// Prisma — Pure-Dunder Cross-Target GPU Shader Compiler (SPIR-V 1.3 + Metal MSL).
+// Zero C/ObjC/C++/Rust/Swift shims, zero libshaderc, zero glslang, zero SPIRV-Cross.
+
+import .token as token
+import .ast as ast
+import .lexer as lexer
+import .parser as parser
+import .ir as ir
+import .checker as checker
+import .spirv_defs as spirv_defs
+import .spirv_emit as spirv_emit
+import .spirv_dis as spirv_dis
+import .msl_emit as msl_emit
+
+pub type Token = token.Token
+pub type TokenKind = token.TokenKind
+pub type Span = token.Span
+pub type Stage = ast.Stage
+pub type StorageClass = ast.StorageClass
+pub type BuiltinKind = ast.BuiltinKind
+pub type Program = ast.Program
+pub type Module = ir.Module
+pub type TypeId = ir.TypeId
+pub type TypeKind = ir.TypeKind
+
+pub const SPV_MAGIC: u32 = spirv_defs.SPV_MAGIC
+pub const SPV_VERSION_1_3: u32 = spirv_defs.SPV_VERSION_1_3
+
+pub struct EntryInfo {
+    name: string,
+    stage: ast.Stage,
+    workgroup_x: i32,
+    workgroup_y: i32,
+    workgroup_z: i32,
+}
+
+pub struct EntrySpirv {
+    name: string,
+    stage: ast.Stage,
+    words: []u32,
+    bytes: []u8,
+}
+
+pub struct CompiledShader {
+    entries: []EntrySpirv,
+    msl: string,
+}
+
+// Lex Prisma Shading Language source into tokens.
+pub fn tokenize(src: string) -> Result<[]token.Token, string> {
+    lexer.tokenize(src)
+}
+
+// Parse Prisma Shading Language source into an arena AST.
+pub fn parse(src: string) -> Result<ast.Program, string> {
+    parser.parse(src)
+}
+
+// Parse + typecheck + std430 layout + IR lowering.
+pub fn check(src: string) -> Result<ir.Module, string> {
+    prog := parser.parse(src)?
+    m := checker.check(&prog)?
+    .Ok(m)
+}
+
+// List all entry points (@vertex, @fragment, @compute) in a checked IR module.
+pub fn entry_points(m: &ir.Module) -> []EntryInfo {
+    mut out: []EntryInfo = []
+    for i in 0..i32(m.funcs.len) {
+        f := &m.funcs[i]
+        if f.is_entry {
+            out.push(EntryInfo {
+                name: f.name.clone(),
+                stage: f.stage,
+                workgroup_x: f.workgroup_x,
+                workgroup_y: f.workgroup_y,
+                workgroup_z: f.workgroup_z,
+            })
+        }
+    }
+    out
+}
+
+// Compile a specific entry point (or the first entry point if entry_name == "") to SPIR-V 1.3 words.
+pub fn compile_spirv(src: string, entry_name: string) -> Result<[]u32, string> {
+    m := check(src)?
+    mut target := entry_name.clone()
+    if target.len == 0 {
+        for i in 0..i32(m.funcs.len) {
+            if m.funcs[i].is_entry {
+                target = m.funcs[i].name.clone()
+                break
+            }
+        }
+        if target.len == 0 {
+            return .Err("prisma: module has no @vertex, @fragment, or @compute entry points")
+        }
+    }
+    words := spirv_emit.emit_entry(&m, target)?
+    .Ok(words)
+}
+
+// Compile a specific entry point to little-endian SPIR-V 1.3 bytes (ready for VkShaderModule).
+pub fn compile_spirv_bytes(src: string, entry_name: string) -> Result<[]u8, string> {
+    words := compile_spirv(src, entry_name)?
+    bytes := spirv_emit.words_to_bytes(&words)
+    .Ok(bytes)
+}
+
+// Compile every entry point in the source into its own SPIR-V 1.3 module.
+pub fn compile_spirv_all(src: string) -> Result<[]EntrySpirv, string> {
+    m := check(src)?
+    mut out: []EntrySpirv = []
+    for i in 0..i32(m.funcs.len) {
+        f := &m.funcs[i]
+        if f.is_entry {
+            words := spirv_emit.emit_entry(&m, f.name.clone())?
+            bytes := spirv_emit.words_to_bytes(&words)
+            out.push(EntrySpirv {
+                name: f.name.clone(),
+                stage: f.stage,
+                words: move words,
+                bytes: move bytes,
+            })
+        }
+    }
+    if out.len == 0 {
+        return .Err("prisma: module has no @vertex, @fragment, or @compute entry points")
+    }
+    .Ok(out)
+}
+
+// Compile Prisma Shading Language source to Apple Metal Shading Language (MSL).
+pub fn compile_msl(src: string) -> Result<string, string> {
+    m := check(src)?
+    msl := msl_emit.emit_module(&m)?
+    .Ok(msl)
+}
+
+// Compile once through the frontend & IR and emit both SPIR-V 1.3 (all entry points) and MSL.
+pub fn compile_all(src: string) -> Result<CompiledShader, string> {
+    m := check(src)?
+    mut entries: []EntrySpirv = []
+    for i in 0..i32(m.funcs.len) {
+        f := &m.funcs[i]
+        if f.is_entry {
+            words := spirv_emit.emit_entry(&m, f.name.clone())?
+            bytes := spirv_emit.words_to_bytes(&words)
+            entries.push(EntrySpirv {
+                name: f.name.clone(),
+                stage: f.stage,
+                words: move words,
+                bytes: move bytes,
+            })
+        }
+    }
+    msl := msl_emit.emit_module(&m)?
+    res := CompiledShader { entries: move entries, msl: msl }
+    .Ok(res)
+}
+
+// Disassemble a SPIR-V binary word stream into human-readable SPIR-V assembly.
+pub fn disassemble_spirv(words: &[]u32) -> Result<string, string> {
+    spirv_dis.disassemble(words)
+}
+
+// Convert SPIR-V u32 words to little-endian bytes.
+pub fn words_to_bytes(words: &[]u32) -> []u8 {
+    spirv_emit.words_to_bytes(words)
+}

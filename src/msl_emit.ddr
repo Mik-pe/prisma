@@ -1,0 +1,1800 @@
+// Apple Metal Shading Language (MSL) Backend for Prisma.
+// Emits clean, self-contained MSL 2.x/3.x source from a typed ir.Module.
+
+import .ast as ast
+import .ir as ir
+import .token as tok
+
+struct StructRoles {
+    used_as_vs_in: []bool,
+    used_as_vs_out: []bool,
+    used_as_fs_in: []bool,
+    used_as_fs_out: []bool,
+}
+
+struct MslEmitter {
+    out: string,
+    indent: i32,
+    num_funcs: i32,
+    num_globals: i32,
+    // Flat matrices: [func_id * num_globals + global_id]
+    global_used: []bool,
+    // Flat matrix: [func_id * num_funcs + callee_id]
+    func_calls: []bool,
+    // Per-function local name table (populated while emitting a function)
+    local_names: []string,
+    // Current function return wrapping (for fragment bare return with location > 0)
+    wrap_frag_ret_struct: string,
+}
+
+impl MslEmitter {
+    fn new(num_funcs: i32, num_globals: i32) -> Self {
+        mut gu: []bool = []
+        gu_len := num_funcs * num_globals
+        for _ in 0..gu_len {
+            gu.push(false)
+        }
+        mut fc: []bool = []
+        fc_len := num_funcs * num_funcs
+        for _ in 0..fc_len {
+            fc.push(false)
+        }
+        Self {
+            out: "",
+            indent: 0,
+            num_funcs: num_funcs,
+            num_globals: num_globals,
+            global_used: move gu,
+            func_calls: move fc,
+            local_names: [],
+            wrap_frag_ret_struct: "",
+        }
+    }
+
+    fn write(&mut self, s: string) {
+        self.out = self.out + s
+    }
+
+    fn write_indent(&mut self) {
+        for _ in 0..self.indent {
+            self.out = self.out + "    "
+        }
+    }
+
+    fn writeln(&mut self, s: string) {
+        self.write_indent()
+        self.out = self.out + s + "\n"
+    }
+
+    fn write_blank(&mut self) {
+        self.out = self.out + "\n"
+    }
+
+    fn has_global(&self, fi: i32, gi: i32) -> bool {
+        if self.num_globals == 0 { return false }
+        self.global_used[fi * self.num_globals + gi]
+    }
+
+    fn mark_global(&mut self, fi: i32, gi: i32) {
+        if gi >= 0 && gi < self.num_globals {
+            self.global_used[fi * self.num_globals + gi] = true
+        }
+    }
+
+    fn mark_call(&mut self, fi: i32, callee: i32) {
+        if callee >= 0 && callee < self.num_funcs {
+            self.func_calls[fi * self.num_funcs + callee] = true
+        }
+    }
+
+    fn scan_expr(&mut self, m: &ir.Module, fi: i32, eid: ir.IrExprId) {
+        if eid == ir.INVALID_ID || eid < 0 || eid >= i32(m.exprs.len) {
+            return
+        }
+        e := &m.exprs[eid]
+        match e.kind {
+            .GlobalRef => {
+                self.mark_global(fi, e.global_id)
+            },
+            .CallUser => {
+                self.mark_call(fi, e.func_id)
+                for i in 0..i32(e.args.len) {
+                    self.scan_expr(m, fi, e.args[i])
+                }
+            },
+            .CallBuiltin | .Construct => {
+                for i in 0..i32(e.args.len) {
+                    self.scan_expr(m, fi, e.args[i])
+                }
+            },
+            .Unary | .Cast | .Swizzle | .FieldAccess => {
+                self.scan_expr(m, fi, e.lhs)
+            },
+            .Binary | .IndexAccess => {
+                self.scan_expr(m, fi, e.lhs)
+                self.scan_expr(m, fi, e.rhs)
+            },
+            .SelectExpr => {
+                self.scan_expr(m, fi, e.lhs)
+                self.scan_expr(m, fi, e.rhs)
+                self.scan_expr(m, fi, e.extra)
+            },
+            .IntLit | .FloatLit | .BoolLit | .LocalRef => {},
+        }
+    }
+
+    fn scan_stmt(&mut self, m: &ir.Module, fi: i32, sid: ir.IrStmtId) {
+        if sid == ir.INVALID_ID || sid < 0 || sid >= i32(m.stmts.len) {
+            return
+        }
+        s := &m.stmts[sid]
+        match s.kind {
+            .Block => {
+                for i in 0..i32(s.stmts.len) {
+                    self.scan_stmt(m, fi, s.stmts[i])
+                }
+            },
+            .LocalInit => {
+                self.scan_expr(m, fi, s.expr)
+            },
+            .Store => {
+                self.scan_expr(m, fi, s.target_expr)
+                self.scan_expr(m, fi, s.expr)
+            },
+            .ExprStmt | .Return => {
+                self.scan_expr(m, fi, s.expr)
+            },
+            .If => {
+                self.scan_expr(m, fi, s.expr)
+                self.scan_stmt(m, fi, s.then_stmt)
+                self.scan_stmt(m, fi, s.else_stmt)
+            },
+            .While => {
+                self.scan_expr(m, fi, s.expr)
+                self.scan_stmt(m, fi, s.then_stmt)
+                self.scan_stmt(m, fi, s.continue_stmt)
+            },
+            .Break | .Continue | .Discard => {},
+        }
+    }
+
+    fn analyze_globals(&mut self, m: &ir.Module) {
+        for fi in 0..self.num_funcs {
+            self.scan_stmt(m, fi, m.funcs[fi].body)
+        }
+        // Transitive closure over user function call graph
+        mut changed := true
+        while changed {
+            changed = false
+            for fi in 0..self.num_funcs {
+                for callee in 0..self.num_funcs {
+                    if self.func_calls[fi * self.num_funcs + callee] {
+                        for gi in 0..self.num_globals {
+                            if self.global_used[callee * self.num_globals + gi] &&
+                               !self.global_used[fi * self.num_globals + gi] {
+                                self.global_used[fi * self.num_globals + gi] = true
+                                changed = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn classify_structs(m: &ir.Module) -> StructRoles {
+    n := i32(m.structs.len)
+    mut vs_in: []bool = []
+    mut vs_out: []bool = []
+    mut fs_in: []bool = []
+    mut fs_out: []bool = []
+    for _ in 0..n {
+        vs_in.push(false)
+        vs_out.push(false)
+        fs_in.push(false)
+        fs_out.push(false)
+    }
+    for fi in 0..i32(m.funcs.len) {
+        f := &m.funcs[fi]
+        if !f.is_entry { continue }
+        for pi in 0..f.param_count {
+            pty := f.locals[pi].ty
+            if pty >= 0 && pty < i32(m.types.len) && m.types[pty].kind == .Struct {
+                sid := m.types[pty].struct_id
+                if sid >= 0 && sid < n {
+                    if f.stage == .Vertex {
+                        vs_in[sid] = true
+                    } else if f.stage == .Fragment {
+                        fs_in[sid] = true
+                    }
+                }
+            }
+        }
+        rty := f.ret_ty
+        if rty >= 0 && rty < i32(m.types.len) && m.types[rty].kind == .Struct {
+            sid := m.types[rty].struct_id
+            if sid >= 0 && sid < n {
+                if f.stage == .Vertex {
+                    vs_out[sid] = true
+                } else if f.stage == .Fragment {
+                    fs_out[sid] = true
+                }
+            }
+        }
+    }
+    StructRoles {
+        used_as_vs_in: move vs_in,
+        used_as_vs_out: move vs_out,
+        used_as_fs_in: move fs_in,
+        used_as_fs_out: move fs_out,
+    }
+}
+
+fn is_integer_or_int_vec(m: &ir.Module, ty: ir.TypeId) -> bool {
+    if ty < 0 || ty >= i32(m.types.len) { return false }
+    t := &m.types[ty]
+    match t.kind {
+        .I32 | .U32 | .Bool => true,
+        .Vector => t.elem_ty == ir.TY_I32 || t.elem_ty == ir.TY_U32 || t.elem_ty == ir.TY_BOOL,
+        _ => false,
+    }
+}
+
+fn msl_type(m: &ir.Module, ty: ir.TypeId) -> Result<string, string> {
+    if ty < 0 || ty >= i32(m.types.len) {
+        return .Err(f"msl_emit: invalid type id {ty}")
+    }
+    t := &m.types[ty]
+    match t.kind {
+        .Void => .Ok("void"),
+        .Bool => .Ok("bool"),
+        .I32 => .Ok("int"),
+        .U32 => .Ok("uint"),
+        .F32 => .Ok("float"),
+        .Vector => {
+            prefix := if t.elem_ty == ir.TY_I32 {
+                "int"
+            } else if t.elem_ty == ir.TY_U32 {
+                "uint"
+            } else if t.elem_ty == ir.TY_BOOL {
+                "bool"
+            } else {
+                "float"
+            }
+            s := f"{prefix}{t.count}"
+            .Ok(s)
+        },
+        .Matrix => {
+            s := f"float{t.count}x{t.count}"
+            .Ok(s)
+        },
+        .Struct => {
+            if t.struct_id < 0 || t.struct_id >= i32(m.structs.len) {
+                return .Err(f"msl_emit: invalid struct id {t.struct_id}")
+            }
+            s := m.structs[t.struct_id].name.clone()
+            .Ok(s)
+        },
+        .Texture2D => .Ok("texture2d<float>"),
+        .Sampler => .Ok("sampler"),
+        .StorageTex2D => .Ok("texture2d<float, access::read_write>"),
+        .FixedArray => {
+            elem := msl_type(m, t.elem_ty)?
+            s := f"array<{elem}, {t.count}>"
+            .Ok(s)
+        },
+        .RuntimeArray => {
+            elem := msl_type(m, t.elem_ty)?
+            .Ok(elem)
+        },
+    }
+}
+
+// Formats a C/MSL variable or field declaration, handling C-style fixed arrays:
+// e.g. `float weights[8]` or `float4 pos`.
+fn format_var_decl(m: &ir.Module, ty: ir.TypeId, name: string) -> Result<string, string> {
+    if ty < 0 || ty >= i32(m.types.len) {
+        return .Err(f"msl_emit: invalid type id {ty}")
+    }
+    mut cur_ty := ty
+    mut dims := ""
+    while cur_ty >= 0 && cur_ty < i32(m.types.len) && m.types[cur_ty].kind == .FixedArray {
+        dims = dims + f"[{m.types[cur_ty].count}]"
+        cur_ty = m.types[cur_ty].elem_ty
+    }
+    base := msl_type(m, cur_ty)?
+    res := f"{base} {name}{dims}"
+    .Ok(res)
+}
+
+fn format_zero_init(m: &ir.Module, ty: ir.TypeId) -> Result<string, string> {
+    if ty < 0 || ty >= i32(m.types.len) {
+        return .Err(f"msl_emit: invalid type id {ty}")
+    }
+    t := &m.types[ty]
+    match t.kind {
+        .Bool => .Ok("false"),
+        .I32 => .Ok("0"),
+        .U32 => .Ok("0u"),
+        .F32 => .Ok("0.0f"),
+        .Vector => {
+            tname := msl_type(m, ty)?
+            zero := if t.elem_ty == ir.TY_F32 {
+                "0.0f"
+            } else if t.elem_ty == ir.TY_U32 {
+                "0u"
+            } else if t.elem_ty == ir.TY_BOOL {
+                "false"
+            } else {
+                "0"
+            }
+            s := f"{tname}({zero})"
+            .Ok(s)
+        },
+        .Matrix => {
+            tname := msl_type(m, ty)?
+            s := f"{tname}(0.0f)"
+            .Ok(s)
+        },
+        .Struct | .FixedArray => .Ok("{}"),
+        _ => .Ok("{}"),
+    }
+}
+
+fn format_float(val: f64) -> string {
+    s := f"{val}"
+    mut has_dot_or_exp := false
+    mut ends_with_dot := false
+    bytes := s.bytes()
+    n := i32(bytes.len)
+    for i in 0..n {
+        b := bytes[i]
+        if b == 46 { // '.'
+            has_dot_or_exp = true
+            ends_with_dot = (i == n - 1)
+        } else if b == 101 || b == 69 { // 'e' or 'E'
+            has_dot_or_exp = true
+            ends_with_dot = false
+        }
+    }
+    if ends_with_dot {
+        return s + "0f"
+    }
+    if !has_dot_or_exp {
+        return s + ".0f"
+    }
+    s + "f"
+}
+
+fn format_int(val: i64, ty: ir.TypeId) -> string {
+    if ty == ir.TY_U32 {
+        return f"{val}u"
+    }
+    if val == -2147483648 {
+        return "(-2147483647 - 1)"
+    }
+    f"{val}"
+}
+
+fn builtin_attr(b: ast.BuiltinKind) -> Result<string, string> {
+    match b {
+        .Position => .Ok("[[position]]"),
+        .FragCoord => .Ok("[[position]]"),
+        .FrontFacing => .Ok("[[front_facing]]"),
+        .VertexIndex => .Ok("[[vertex_id]]"),
+        .InstanceIndex => .Ok("[[instance_id]]"),
+        .GlobalInvocationId => .Ok("[[thread_position_in_grid]]"),
+        .LocalInvocationId => .Ok("[[thread_position_in_threadgroup]]"),
+        .WorkgroupId => .Ok("[[threadgroup_position_in_grid]]"),
+        .NumWorkgroups => .Ok("[[threadgroups_per_grid]]"),
+        .None => .Ok(""),
+    }
+}
+
+fn swizzle_char(c: i32) -> string {
+    if c == 0 { return "x" }
+    if c == 1 { return "y" }
+    if c == 2 { return "z" }
+    "w"
+}
+
+fn format_global_param(m: &ir.Module, g: &ir.IrGlobal, with_attr: bool) -> Result<string, string> {
+    t := &m.types[g.ty]
+    match g.storage {
+        .Push => {
+            tname := msl_type(m, g.ty)?
+            if with_attr {
+                s := f"constant {tname}& {g.name} [[buffer(30)]]"
+                return .Ok(s)
+            }
+            s := f"constant {tname}& {g.name}"
+            .Ok(s)
+        },
+        .Uniform => {
+            tname := msl_type(m, g.ty)?
+            if with_attr {
+                s := f"constant {tname}& {g.name} [[buffer({g.binding})]]"
+                return .Ok(s)
+            }
+            s := f"constant {tname}& {g.name}"
+            .Ok(s)
+        },
+        .StorageRead => {
+            if t.kind == .RuntimeArray {
+                elem := msl_type(m, t.elem_ty)?
+                if with_attr {
+                    s := f"const device {elem}* {g.name} [[buffer({g.binding})]]"
+                    return .Ok(s)
+                }
+                s := f"const device {elem}* {g.name}"
+                return .Ok(s)
+            }
+            tname := msl_type(m, g.ty)?
+            if with_attr {
+                s := f"const device {tname}& {g.name} [[buffer({g.binding})]]"
+                return .Ok(s)
+            }
+            s := f"const device {tname}& {g.name}"
+            .Ok(s)
+        },
+        .StorageReadWrite => {
+            if t.kind == .RuntimeArray {
+                elem := msl_type(m, t.elem_ty)?
+                if with_attr {
+                    s := f"device {elem}* {g.name} [[buffer({g.binding})]]"
+                    return .Ok(s)
+                }
+                s := f"device {elem}* {g.name}"
+                return .Ok(s)
+            }
+            tname := msl_type(m, g.ty)?
+            if with_attr {
+                s := f"device {tname}& {g.name} [[buffer({g.binding})]]"
+                return .Ok(s)
+            }
+            s := f"device {tname}& {g.name}"
+            .Ok(s)
+        },
+        .Texture => {
+            if with_attr {
+                s := f"texture2d<float> {g.name} [[texture({g.binding})]]"
+                return .Ok(s)
+            }
+            s := f"texture2d<float> {g.name}"
+            .Ok(s)
+        },
+        .Sampler => {
+            if with_attr {
+                s := f"sampler {g.name} [[sampler({g.binding})]]"
+                return .Ok(s)
+            }
+            s := f"sampler {g.name}"
+            .Ok(s)
+        },
+        .StorageTexRead => {
+            if with_attr {
+                s := f"texture2d<float, access::read> {g.name} [[texture({g.binding})]]"
+                return .Ok(s)
+            }
+            s := f"texture2d<float, access::read> {g.name}"
+            .Ok(s)
+        },
+        .StorageTexWrite => {
+            if with_attr {
+                s := f"texture2d<float, access::write> {g.name} [[texture({g.binding})]]"
+                return .Ok(s)
+            }
+            s := f"texture2d<float, access::write> {g.name}"
+            .Ok(s)
+        },
+        .StorageTexReadWrite => {
+            if with_attr {
+                s := f"texture2d<float, access::read_write> {g.name} [[texture({g.binding})]]"
+                return .Ok(s)
+            }
+            s := f"texture2d<float, access::read_write> {g.name}"
+            .Ok(s)
+        },
+    }
+}
+
+fn needs_postfix_parens(e: &ir.IrExpr) -> bool {
+    match e.kind {
+        .Unary | .Binary | .SelectExpr => true,
+        _ => false,
+    }
+}
+
+fn emit_expr(em: &MslEmitter, m: &ir.Module, fi: i32, eid: ir.IrExprId) -> Result<string, string> {
+    if eid == ir.INVALID_ID || eid < 0 || eid >= i32(m.exprs.len) {
+        return .Err(f"msl_emit: invalid expr id {eid}")
+    }
+    e := &m.exprs[eid]
+    match e.kind {
+        .IntLit => {
+            s := format_int(e.int_val, e.ty)
+            .Ok(s)
+        },
+        .FloatLit => {
+            s := format_float(e.float_val)
+            .Ok(s)
+        },
+        .BoolLit => {
+            if e.bool_val { .Ok("true") } else { .Ok("false") }
+        },
+        .LocalRef => {
+            if e.local_id < 0 || e.local_id >= i32(em.local_names.len) {
+                return .Err(f"msl_emit: invalid local id {e.local_id}")
+            }
+            s := em.local_names[e.local_id].clone()
+            .Ok(s)
+        },
+        .GlobalRef => {
+            if e.global_id < 0 || e.global_id >= i32(m.globals.len) {
+                return .Err(f"msl_emit: invalid global id {e.global_id}")
+            }
+            s := m.globals[e.global_id].name.clone()
+            .Ok(s)
+        },
+        .Unary => {
+            inner := emit_expr(em, m, fi, e.lhs)?
+            op := match e.unary_op {
+                .Neg => "-",
+                .Not => "!",
+                .BitNot => "~",
+            }
+            s := f"({op}{inner})"
+            .Ok(s)
+        },
+        .Binary => {
+            lhs := emit_expr(em, m, fi, e.lhs)?
+            rhs := emit_expr(em, m, fi, e.rhs)?
+            if e.bin_op == .Mod && m.is_float_or_fvec(e.ty) {
+                s := f"fmod({lhs}, {rhs})"
+                return .Ok(s)
+            }
+            op := match e.bin_op {
+                .Add => "+",
+                .Sub => "-",
+                .Mul => "*",
+                .Div => "/",
+                .Mod => "%",
+                .Eq => "==",
+                .NotEq => "!=",
+                .Lt => "<",
+                .LtEq => "<=",
+                .Gt => ">",
+                .GtEq => ">=",
+                .LogAnd => "&&",
+                .LogOr => "||",
+                .BitAnd => "&",
+                .BitOr => "|",
+                .BitXor => "^",
+                .Shl => "<<",
+                .Shr => ">>",
+            }
+            s := f"({lhs} {op} {rhs})"
+            .Ok(s)
+        },
+        .Cast => {
+            tname := msl_type(m, e.ty)?
+            inner := emit_expr(em, m, fi, e.lhs)?
+            s := f"{tname}({inner})"
+            .Ok(s)
+        },
+        .Construct => {
+            mut args_str := ""
+            for i in 0..i32(e.args.len) {
+                if i > 0 { args_str = args_str + ", " }
+                a := emit_expr(em, m, fi, e.args[i])?
+                args_str = args_str + a
+            }
+            t := &m.types[e.ty]
+            match t.kind {
+                .Struct => {
+                    sname := m.structs[t.struct_id].name.clone()
+                    s := f"{sname}{{{args_str}}}"
+                    .Ok(s)
+                },
+                .FixedArray => {
+                    s := f"{{{args_str}}}"
+                    .Ok(s)
+                },
+                _ => {
+                    tname := msl_type(m, e.ty)?
+                    s := f"{tname}({args_str})"
+                    .Ok(s)
+                },
+            }
+        },
+        .Swizzle => {
+            base := emit_expr(em, m, fi, e.lhs)?
+            wrapped := if needs_postfix_parens(&m.exprs[e.lhs]) { f"({base})" } else { base }
+            mut sw := ""
+            if e.swizzle_len >= 1 { sw = sw + swizzle_char(e.sw0) }
+            if e.swizzle_len >= 2 { sw = sw + swizzle_char(e.sw1) }
+            if e.swizzle_len >= 3 { sw = sw + swizzle_char(e.sw2) }
+            if e.swizzle_len >= 4 { sw = sw + swizzle_char(e.sw3) }
+            s := f"{wrapped}.{sw}"
+            .Ok(s)
+        },
+        .FieldAccess => {
+            base := emit_expr(em, m, fi, e.lhs)?
+            wrapped := if needs_postfix_parens(&m.exprs[e.lhs]) { f"({base})" } else { base }
+            lhs_ty := m.exprs[e.lhs].ty
+            if lhs_ty < 0 || lhs_ty >= i32(m.types.len) || m.types[lhs_ty].kind != .Struct {
+                return .Err(f"msl_emit: field access on non-struct type {lhs_ty}")
+            }
+            sid := m.types[lhs_ty].struct_id
+            st := &m.structs[sid]
+            if e.field_idx < 0 || e.field_idx >= i32(st.fields.len) {
+                return .Err(f"msl_emit: invalid field index {e.field_idx} on struct {st.name}")
+            }
+            fname := st.fields[e.field_idx].name.clone()
+            s := f"{wrapped}.{fname}"
+            .Ok(s)
+        },
+        .IndexAccess => {
+            base := emit_expr(em, m, fi, e.lhs)?
+            wrapped := if needs_postfix_parens(&m.exprs[e.lhs]) { f"({base})" } else { base }
+            idx := emit_expr(em, m, fi, e.rhs)?
+            s := f"{wrapped}[{idx}]"
+            .Ok(s)
+        },
+        .CallUser => {
+            if e.func_id < 0 || e.func_id >= i32(m.funcs.len) {
+                return .Err(f"msl_emit: invalid callee func id {e.func_id}")
+            }
+            callee := &m.funcs[e.func_id]
+            mut args_str := ""
+            mut arg_count := 0
+            for i in 0..i32(e.args.len) {
+                if arg_count > 0 { args_str = args_str + ", " }
+                a := emit_expr(em, m, fi, e.args[i])?
+                args_str = args_str + a
+                arg_count += 1
+            }
+            // Forward all global resources used by callee
+            for gi in 0..em.num_globals {
+                if em.has_global(e.func_id, gi) {
+                    if arg_count > 0 { args_str = args_str + ", " }
+                    args_str = args_str + m.globals[gi].name
+                    arg_count += 1
+                }
+            }
+            s := f"{callee.name}({args_str})"
+            .Ok(s)
+        },
+        .CallBuiltin => {
+            emit_builtin_call(em, m, fi, e)
+        },
+        .SelectExpr => {
+            cond := emit_expr(em, m, fi, e.lhs)?
+            tval := emit_expr(em, m, fi, e.rhs)?
+            fval := emit_expr(em, m, fi, e.extra)?
+            s := f"(({cond}) ? ({tval}) : ({fval}))"
+            .Ok(s)
+        },
+    }
+}
+
+fn emit_builtin_call(em: &MslEmitter, m: &ir.Module, fi: i32, e: &ir.IrExpr) -> Result<string, string> {
+    mut args: []string = []
+    for i in 0..i32(e.args.len) {
+        a := emit_expr(em, m, fi, e.args[i])?
+        args.push(move a)
+    }
+    match e.builtin_fn {
+        .Sample => {
+            if args.len < 3 { return .Err("msl_emit: sample requires 3 args") }
+            s := f"{args[0]}.sample({args[1]}, {args[2]})"
+            return .Ok(s)
+        },
+        .SampleLod => {
+            if args.len < 4 { return .Err("msl_emit: sample_lod requires 4 args") }
+            s := f"{args[0]}.sample({args[1]}, {args[2]}, level({args[3]}))"
+            return .Ok(s)
+        },
+        .TexLoad => {
+            if args.len < 2 { return .Err("msl_emit: tex_load requires 2 args") }
+            s := f"{args[0]}.read(uint2({args[1]}))"
+            return .Ok(s)
+        },
+        .TexStore => {
+            if args.len < 3 { return .Err("msl_emit: tex_store requires 3 args") }
+            s := f"{args[0]}.write({args[2]}, uint2({args[1]}))"
+            return .Ok(s)
+        },
+        .TexSize => {
+            if args.len < 1 { return .Err("msl_emit: tex_size requires 1 arg") }
+            s := f"uint2({args[0]}.get_width(), {args[0]}.get_height())"
+            return .Ok(s)
+        },
+        .ArrayLen => {
+            return .Ok("0u")
+        },
+        .Degrees => {
+            if args.len < 1 { return .Err("msl_emit: degrees requires 1 arg") }
+            s := f"(({args[0]}) * 57.29577951308232f)"
+            return .Ok(s)
+        },
+        .Radians => {
+            if args.len < 1 { return .Err("msl_emit: radians requires 1 arg") }
+            s := f"(({args[0]}) * 0.017453292519943295f)"
+            return .Ok(s)
+        },
+        .Select => {
+            if args.len < 3 { return .Err("msl_emit: select requires 3 args") }
+            s := f"(({args[0]}) ? ({args[1]}) : ({args[2]}))"
+            return .Ok(s)
+        },
+        _ => {},
+    }
+
+    fname := match e.builtin_fn {
+        .Abs => "abs",
+        .Sign => "sign",
+        .Floor => "floor",
+        .Ceil => "ceil",
+        .Round => "round",
+        .Trunc => "trunc",
+        .Fract => "fract",
+        .Min => "min",
+        .Max => "max",
+        .Clamp => "clamp",
+        .Mix => "mix",
+        .Step => "step",
+        .Smoothstep => "smoothstep",
+        .Sqrt => "sqrt",
+        .InverseSqrt => "rsqrt",
+        .Pow => "pow",
+        .Exp => "exp",
+        .Exp2 => "exp2",
+        .Log => "log",
+        .Log2 => "log2",
+        .Sin => "sin",
+        .Cos => "cos",
+        .Tan => "tan",
+        .Asin => "asin",
+        .Acos => "acos",
+        .Atan => "atan",
+        .Atan2 => "atan2",
+        .Fma => "fma",
+        .Length => "length",
+        .Distance => "distance",
+        .Dot => "dot",
+        .Cross => "cross",
+        .Normalize => "normalize",
+        .Reflect => "reflect",
+        .Refract => "refract",
+        .Select => "select",
+        .Dpdx => "dfdx",
+        .Dpdy => "dfdy",
+        .Fwidth => "fwidth",
+        _ => {
+            return .Err(f"msl_emit: unsupported builtin function {e.builtin_fn}")
+        },
+    }
+
+    mut joined := ""
+    for i in 0..i32(args.len) {
+        if i > 0 { joined = joined + ", " }
+        joined = joined + args[i]
+    }
+    res := f"{fname}({joined})"
+    .Ok(res)
+}
+
+fn emit_step_expr(em: &MslEmitter, m: &ir.Module, fi: i32, sid: ir.IrStmtId) -> Result<string, string> {
+    if sid == ir.INVALID_ID || sid < 0 || sid >= i32(m.stmts.len) {
+        return .Ok("")
+    }
+    s := &m.stmts[sid]
+    match s.kind {
+        .Store => {
+            lhs := emit_expr(em, m, fi, s.target_expr)?
+            rhs := emit_expr(em, m, fi, s.expr)?
+            res := f"{lhs} = {rhs}"
+            .Ok(res)
+        },
+        .ExprStmt => {
+            emit_expr(em, m, fi, s.expr)
+        },
+        .Block => {
+            mut parts := ""
+            mut count := 0
+            for i in 0..i32(s.stmts.len) {
+                part := emit_step_expr(em, m, fi, s.stmts[i])?
+                if part != "" {
+                    if count > 0 { parts = parts + ", " }
+                    parts = parts + part
+                    count += 1
+                }
+            }
+            .Ok(parts)
+        },
+        _ => .Err(f"msl_emit: unsupported continue_stmt kind {s.kind} in for-loop"),
+    }
+}
+
+fn emit_stmt_list(em: &mut MslEmitter, m: &ir.Module, fi: i32, stmts: &[]ir.IrStmtId) -> Result<bool, string> {
+    for i in 0..i32(stmts.len) {
+        emit_stmt(em, m, fi, stmts[i])?
+    }
+    .Ok(true)
+}
+
+fn emit_block_body(em: &mut MslEmitter, m: &ir.Module, fi: i32, sid: ir.IrStmtId) -> Result<bool, string> {
+    if sid == ir.INVALID_ID || sid < 0 || sid >= i32(m.stmts.len) {
+        return .Ok(true)
+    }
+    s := &m.stmts[sid]
+    if s.kind == .Block {
+        emit_stmt_list(em, m, fi, &s.stmts)?;
+        return .Ok(true)
+    }
+    emit_stmt(em, m, fi, sid)
+}
+
+fn emit_stmt(em: &mut MslEmitter, m: &ir.Module, fi: i32, sid: ir.IrStmtId) -> Result<bool, string> {
+    if sid == ir.INVALID_ID || sid < 0 || sid >= i32(m.stmts.len) {
+        return .Ok(true)
+    }
+    s := &m.stmts[sid]
+    f := &m.funcs[fi]
+    match s.kind {
+        .Block => {
+            em.writeln("{")
+            em.indent += 1
+            emit_stmt_list(em, m, fi, &s.stmts)?;
+            em.indent -= 1
+            em.writeln("}")
+            .Ok(true)
+        },
+        .LocalInit => {
+            if s.local_id < 0 || s.local_id >= i32(f.locals.len) {
+                return .Err(f"msl_emit: invalid local id {s.local_id} in LocalInit")
+            }
+            loc := &f.locals[s.local_id]
+            lname := em.local_names[s.local_id].clone()
+            decl := format_var_decl(m, loc.ty, lname)?
+            if s.expr != ir.INVALID_ID {
+                val := emit_expr(em, m, fi, s.expr)?
+                em.writeln(f"{decl} = {val};")
+            } else {
+                z := format_zero_init(m, loc.ty)?
+                em.writeln(f"{decl} = {z};")
+            }
+            .Ok(true)
+        },
+        .Store => {
+            lhs := emit_expr(em, m, fi, s.target_expr)?
+            rhs := emit_expr(em, m, fi, s.expr)?
+            em.writeln(f"{lhs} = {rhs};")
+            .Ok(true)
+        },
+        .ExprStmt => {
+            val := emit_expr(em, m, fi, s.expr)?
+            em.writeln(f"{val};")
+            .Ok(true)
+        },
+        .If => {
+            cond := emit_expr(em, m, fi, s.expr)?
+            em.writeln(f"if ({cond}) {{")
+            em.indent += 1
+            emit_block_body(em, m, fi, s.then_stmt)?;
+            em.indent -= 1
+            if s.else_stmt != ir.INVALID_ID {
+                es := &m.stmts[s.else_stmt]
+                if es.kind == .If {
+                    em.write_indent()
+                    em.write("} else ")
+                    emit_else_if(em, m, fi, s.else_stmt)?;
+                } else {
+                    em.writeln("} else {")
+                    em.indent += 1
+                    emit_block_body(em, m, fi, s.else_stmt)?;
+                    em.indent -= 1
+                    em.writeln("}")
+                }
+            } else {
+                em.writeln("}")
+            }
+            .Ok(true)
+        },
+        .While => {
+            cond := if s.expr != ir.INVALID_ID {
+                emit_expr(em, m, fi, s.expr)?
+            } else {
+                "true"
+            }
+            if s.continue_stmt == ir.INVALID_ID {
+                em.writeln(f"while ({cond}) {{")
+                em.indent += 1
+                emit_block_body(em, m, fi, s.then_stmt)?;
+                em.indent -= 1
+                em.writeln("}")
+            } else {
+                step := emit_step_expr(em, m, fi, s.continue_stmt)?
+                em.writeln(f"for (; {cond}; {step}) {{")
+                em.indent += 1
+                emit_block_body(em, m, fi, s.then_stmt)?;
+                em.indent -= 1
+                em.writeln("}")
+            }
+            .Ok(true)
+        },
+        .Return => {
+            if s.expr == ir.INVALID_ID {
+                em.writeln("return;")
+            } else {
+                val := emit_expr(em, m, fi, s.expr)?
+                if em.wrap_frag_ret_struct != "" {
+                    em.writeln(f"return {em.wrap_frag_ret_struct}{{{val}}};")
+                } else {
+                    em.writeln(f"return {val};")
+                }
+            }
+            .Ok(true)
+        },
+        .Break => {
+            em.writeln("break;")
+            .Ok(true)
+        },
+        .Continue => {
+            em.writeln("continue;")
+            .Ok(true)
+        },
+        .Discard => {
+            em.writeln("discard_fragment();")
+            .Ok(true)
+        },
+    }
+}
+
+fn emit_else_if(em: &mut MslEmitter, m: &ir.Module, fi: i32, sid: ir.IrStmtId) -> Result<bool, string> {
+    s := &m.stmts[sid]
+    cond := emit_expr(em, m, fi, s.expr)?
+    em.write(f"if ({cond}) {{\n")
+    em.indent += 1
+    emit_block_body(em, m, fi, s.then_stmt)?;
+    em.indent -= 1
+    if s.else_stmt != ir.INVALID_ID {
+        es := &m.stmts[s.else_stmt]
+        if es.kind == .If {
+            em.write_indent()
+            em.write("} else ")
+            emit_else_if(em, m, fi, s.else_stmt)?;
+        } else {
+            em.writeln("} else {")
+            em.indent += 1
+            emit_block_body(em, m, fi, s.else_stmt)?;
+            em.indent -= 1
+            em.writeln("}")
+        }
+    } else {
+        em.writeln("}")
+    }
+    .Ok(true)
+}
+
+fn build_local_names(em: &MslEmitter, m: &ir.Module, fi: i32) -> []string {
+    f := &m.funcs[fi]
+    mut names: []string = []
+    mut used: []string = []
+    // Reserve names of globals forwarded to this function
+    for gi in 0..em.num_globals {
+        if em.has_global(fi, gi) {
+            used.push(m.globals[gi].name.clone())
+        }
+    }
+    for li in 0..i32(f.locals.len) {
+        base := f.locals[li].name.clone()
+        mut collides := false
+        for ui in 0..i32(used.len) {
+            if used[ui] == base {
+                collides = true
+                break
+            }
+        }
+        chosen := if collides { f"{base}_{li}" } else { base }
+        used.push(chosen.clone())
+        names.push(move chosen)
+    }
+    names
+}
+
+fn emit_structs(em: &mut MslEmitter, m: &ir.Module, roles: &StructRoles) -> Result<bool, string> {
+    for si in 0..i32(m.structs.len) {
+        st := &m.structs[si]
+        em.writeln(f"struct {st.name} {{")
+        em.indent += 1
+        is_vs_in_only := roles.used_as_vs_in[si] && !roles.used_as_vs_out[si] && !roles.used_as_fs_in[si]
+        is_fs_out_only := roles.used_as_fs_out[si] && !roles.used_as_vs_out[si] && !roles.used_as_fs_in[si]
+        for fi in 0..i32(st.fields.len) {
+            fld := &st.fields[fi]
+            decl := format_var_decl(m, fld.ty, fld.name.clone())?
+            mut attr := ""
+            if fld.io.builtin != .None {
+                battr := builtin_attr(fld.io.builtin)?
+                if battr != "" {
+                    attr = " " + battr
+                }
+            } else if fld.io.has_location {
+                if is_vs_in_only {
+                    attr = f" [[attribute({fld.io.location})]]"
+                } else if is_fs_out_only {
+                    attr = f" [[color({fld.io.location})]]"
+                } else {
+                    attr = f" [[user(loc{fld.io.location})]]"
+                    if fld.io.flat || is_integer_or_int_vec(m, fld.ty) {
+                        attr = attr + " [[flat]]"
+                    }
+                }
+            }
+            em.writeln(f"{decl}{attr};")
+        }
+        em.indent -= 1
+        em.writeln("};")
+        em.write_blank()
+    }
+    .Ok(true)
+}
+
+fn emit_consts(em: &mut MslEmitter, m: &ir.Module) -> Result<bool, string> {
+    if m.consts.len == 0 {
+        return .Ok(true)
+    }
+    for ci in 0..i32(m.consts.len) {
+        c := &m.consts[ci]
+        tname := msl_type(m, c.ty)?
+        val := if c.ty == ir.TY_F32 {
+            format_float(c.float_val)
+        } else if c.ty == ir.TY_BOOL {
+            if c.bool_val { "true" } else { "false" }
+        } else {
+            format_int(c.int_val, c.ty)
+        }
+        em.writeln(f"constant {tname} {c.name} = {val};")
+    }
+    em.write_blank()
+    .Ok(true)
+}
+
+fn format_helper_signature(em: &MslEmitter, m: &ir.Module, fi: i32) -> Result<string, string> {
+    f := &m.funcs[fi]
+    ret_str := msl_type(m, f.ret_ty)?
+    mut params_str := ""
+    mut count := 0
+    for pi in 0..f.param_count {
+        if count > 0 { params_str = params_str + ", " }
+        p := &f.locals[pi]
+        pname := em.local_names[pi].clone()
+        pdecl := format_var_decl(m, p.ty, pname)?
+        params_str = params_str + pdecl
+        count += 1
+    }
+    for gi in 0..em.num_globals {
+        if em.has_global(fi, gi) {
+            if count > 0 { params_str = params_str + ", " }
+            gp := format_global_param(m, &m.globals[gi], false)?
+            params_str = params_str + gp
+            count += 1
+        }
+    }
+    sig := f"{ret_str} {f.name}({params_str})"
+    .Ok(sig)
+}
+
+fn emit_helper_protos(em: &mut MslEmitter, m: &ir.Module) -> Result<bool, string> {
+    mut any_helper := false
+    for fi in 0..i32(m.funcs.len) {
+        if m.funcs[fi].is_entry { continue }
+        any_helper = true
+        em.local_names = build_local_names(em, m, fi)
+        sig := format_helper_signature(em, m, fi)?
+        em.writeln(f"{sig};")
+    }
+    if any_helper {
+        em.write_blank()
+    }
+    .Ok(true)
+}
+
+fn emit_helper_func(em: &mut MslEmitter, m: &ir.Module, fi: i32) -> Result<bool, string> {
+    em.local_names = build_local_names(em, m, fi)
+    em.wrap_frag_ret_struct = ""
+    sig := format_helper_signature(em, m, fi)?
+    em.writeln(f"{sig} {{")
+    em.indent += 1
+    emit_block_body(em, m, fi, m.funcs[fi].body)?;
+    em.indent -= 1
+    em.writeln("}")
+    em.write_blank()
+    .Ok(true)
+}
+
+fn emit_entry_func(em: &mut MslEmitter, m: &ir.Module, fi: i32) -> Result<bool, string> {
+    f := &m.funcs[fi]
+    em.local_names = build_local_names(em, m, fi)
+    em.wrap_frag_ret_struct = ""
+
+    // Collect loose @location(N) parameters (for @vertex or @fragment).
+    // In MSL, [[attribute(N)]] and [[user(locN)]] must live on struct members
+    // passed via a single [[stage_in]] parameter.
+    mut loose_loc_params: []i32 = []
+    if f.stage == .Vertex || f.stage == .Fragment {
+        for pi in 0..f.param_count {
+            p := &f.locals[pi]
+            if p.io.has_location {
+                loose_loc_params.push(pi)
+            }
+        }
+    }
+
+    stage_in_struct := f"_prisma_{f.name}_in"
+    if loose_loc_params.len > 0 {
+        em.writeln(f"struct {stage_in_struct} {{")
+        em.indent += 1
+        for i in 0..i32(loose_loc_params.len) {
+            pi := loose_loc_params[i]
+            p := &f.locals[pi]
+            pname := em.local_names[pi].clone()
+            decl := format_var_decl(m, p.ty, pname)?
+            attr := if f.stage == .Vertex {
+                f" [[attribute({p.io.location})]]"
+            } else {
+                mut a := f" [[user(loc{p.io.location})]]"
+                if p.io.flat || is_integer_or_int_vec(m, p.ty) {
+                    a = a + " [[flat]]"
+                }
+                a
+            }
+            em.writeln(f"{decl}{attr};")
+        }
+        em.indent -= 1
+        em.writeln("};")
+        em.write_blank()
+    }
+
+    // If @fragment returns a non-struct with @location(N) where N > 0, wrap in a color(N) struct.
+    mut ret_str := if f.stage == .Compute {
+        "void"
+    } else {
+        msl_type(m, f.ret_ty)?
+    }
+    if f.stage == .Fragment && f.ret_io.has_location && f.ret_io.location > 0 &&
+       f.ret_ty >= 0 && f.ret_ty < i32(m.types.len) && m.types[f.ret_ty].kind != .Struct {
+        out_struct := f"_prisma_{f.name}_out"
+        em.writeln(f"struct {out_struct} {{")
+        em.indent += 1
+        em.writeln(f"{ret_str} color [[color({f.ret_io.location})]];")
+        em.indent -= 1
+        em.writeln("};")
+        em.write_blank()
+        ret_str = out_struct.clone()
+        em.wrap_frag_ret_struct = out_struct
+    }
+
+    qual := match f.stage {
+        .Vertex => "vertex",
+        .Fragment => "fragment",
+        .Compute => "kernel",
+    }
+
+    if f.stage == .Compute {
+        em.writeln(f"// @compute({f.workgroup_x}, {f.workgroup_y}, {f.workgroup_z})")
+    }
+
+    mut params: []string = []
+    if loose_loc_params.len > 0 {
+        params.push(f"{stage_in_struct} _prisma_stage_in [[stage_in]]")
+    }
+
+    for pi in 0..f.param_count {
+        p := &f.locals[pi]
+        if (f.stage == .Vertex || f.stage == .Fragment) && p.io.has_location {
+            // Already bundled into _prisma_stage_in
+            continue
+        }
+        pname := em.local_names[pi].clone()
+        decl := format_var_decl(m, p.ty, pname)?
+        if p.io.builtin != .None {
+            battr := builtin_attr(p.io.builtin)?
+            params.push(f"{decl} {battr}")
+        } else if p.ty >= 0 && p.ty < i32(m.types.len) && m.types[p.ty].kind == .Struct &&
+                  (f.stage == .Vertex || f.stage == .Fragment) {
+            params.push(f"{decl} [[stage_in]]")
+        } else {
+            params.push(move decl)
+        }
+    }
+
+    for gi in 0..em.num_globals {
+        if em.has_global(fi, gi) {
+            gp := format_global_param(m, &m.globals[gi], true)?
+            params.push(move gp)
+        }
+    }
+
+    if params.len <= 2 {
+        mut pstr := ""
+        for i in 0..i32(params.len) {
+            if i > 0 { pstr = pstr + ", " }
+            pstr = pstr + params[i]
+        }
+        em.writeln(f"{qual} {ret_str} {f.name}({pstr}) {{")
+    } else {
+        em.writeln(f"{qual} {ret_str} {f.name}(")
+        em.indent += 1
+        for i in 0..i32(params.len) {
+            comma := if i + 1 < i32(params.len) { "," } else { "" }
+            em.writeln(f"{params[i]}{comma}")
+        }
+        em.indent -= 1
+        em.writeln(") {")
+    }
+
+    em.indent += 1
+    // Unpack loose stage_in fields into local variables matching Prisma param names
+    for i in 0..i32(loose_loc_params.len) {
+        pi := loose_loc_params[i]
+        p := &f.locals[pi]
+        pname := em.local_names[pi].clone()
+        decl := format_var_decl(m, p.ty, pname.clone())?
+        em.writeln(f"{decl} = _prisma_stage_in.{pname};")
+    }
+
+    emit_block_body(em, m, fi, f.body)?;
+    em.indent -= 1
+    em.writeln("}")
+    em.write_blank()
+    .Ok(true)
+}
+
+pub fn emit_module(m: &ir.Module) -> Result<string, string> {
+    mut em := MslEmitter::new(i32(m.funcs.len), i32(m.globals.len))
+    em.analyze_globals(m)
+    roles := classify_structs(m)
+
+    em.writeln("#include <metal_stdlib>")
+    em.writeln("using namespace metal;")
+    em.write_blank()
+
+    emit_consts(&mut em, m)?;
+    emit_structs(&mut em, m, &roles)?;
+    emit_helper_protos(&mut em, m)?;
+
+    // Emit helper functions first, then entry points
+    for fi in 0..i32(m.funcs.len) {
+        if !m.funcs[fi].is_entry {
+            emit_helper_func(&mut em, m, fi)?;
+        }
+    }
+    for fi in 0..i32(m.funcs.len) {
+        if m.funcs[fi].is_entry {
+            emit_entry_func(&mut em, m, fi)?;
+        }
+    }
+
+    res := em.out.clone()
+    .Ok(res)
+}
+
+fn str_contains(hay: string, needle: string) -> bool {
+    hb := hay.bytes()
+    nb := needle.bytes()
+    hl := i32(hb.len)
+    nl := i32(nb.len)
+    if nl == 0 { return true }
+    if nl > hl { return false }
+    for i in 0..(hl - nl + 1) {
+        mut ok := true
+        for j in 0..nl {
+            if hb[i + j] != nb[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+@test
+fn test_emit_vertex_fragment_helper_globals() {
+    mut m := ir.Module::new()
+    sp := tok.Span::zero()
+
+    // Struct Push { scale: f32 }
+    push_ty_id := i32(m.types.len)
+    m.types.push(ir.TypeInfo {
+        kind: .Struct, elem_ty: ir.INVALID_ID, count: 0, struct_id: 0,
+        size_bytes: 4, align_bytes: 4, stride_bytes: 0,
+    })
+    m.structs.push(ir.IrStruct {
+        name: "Push",
+        fields: [
+            ir.IrStructField { name: "scale", ty: ir.TY_F32, offset: 0, io: ast.IoAttr::empty() },
+        ],
+        size_bytes: 4, align_bytes: 4, type_id: push_ty_id,
+    })
+
+    // Struct VsOut { @builtin(position) pos: vec4, @location(0) color: vec3, @location(1) id: u32 }
+    vs_out_ty_id := i32(m.types.len)
+    m.types.push(ir.TypeInfo {
+        kind: .Struct, elem_ty: ir.INVALID_ID, count: 0, struct_id: 1,
+        size_bytes: 32, align_bytes: 16, stride_bytes: 0,
+    })
+    m.structs.push(ir.IrStruct {
+        name: "VsOut",
+        fields: [
+            ir.IrStructField {
+                name: "pos", ty: ir.TY_VEC4, offset: 0,
+                io: ast.IoAttr { has_location: false, location: 0, builtin: .Position, flat: false },
+            },
+            ir.IrStructField {
+                name: "color", ty: ir.TY_VEC3, offset: 16,
+                io: ast.IoAttr { has_location: true, location: 0, builtin: .None, flat: false },
+            },
+            ir.IrStructField {
+                name: "id", ty: ir.TY_U32, offset: 28,
+                io: ast.IoAttr { has_location: true, location: 1, builtin: .None, flat: false },
+            },
+        ],
+        size_bytes: 32, align_bytes: 16, type_id: vs_out_ty_id,
+    })
+
+    // Global 0: @push var push: Push
+    m.globals.push(ir.IrGlobal {
+        name: "push", storage: .Push, set: 0, binding: 0, ty: push_ty_id, is_runtime_array_buffer: false,
+    })
+
+    // Helper func 0: fn apply_scale(v: vec3) -> vec3 { return v * push.scale; }
+    mut e_v := ir.IrExpr::empty(.LocalRef, ir.TY_VEC3, sp)
+    e_v.local_id = 0
+    id_v := m.add_expr(move e_v)
+
+    mut e_push := ir.IrExpr::empty(.GlobalRef, push_ty_id, sp)
+    e_push.global_id = 0
+    id_push := m.add_expr(move e_push)
+
+    mut e_scale := ir.IrExpr::empty(.FieldAccess, ir.TY_F32, sp)
+    e_scale.lhs = id_push
+    e_scale.field_idx = 0
+    id_scale := m.add_expr(move e_scale)
+
+    mut e_mul := ir.IrExpr::empty(.Binary, ir.TY_VEC3, sp)
+    e_mul.bin_op = .Mul
+    e_mul.lhs = id_v
+    e_mul.rhs = id_scale
+    id_mul := m.add_expr(move e_mul)
+
+    mut s_ret0 := ir.IrStmt::empty(.Return, sp)
+    s_ret0.expr = id_mul
+    id_ret0 := m.add_stmt(move s_ret0)
+
+    mut s_blk0 := ir.IrStmt::empty(.Block, sp)
+    s_blk0.stmts = [id_ret0]
+    id_blk0 := m.add_stmt(move s_blk0)
+
+    m.funcs.push(ir.IrFunc {
+        name: "apply_scale",
+        is_entry: false,
+        stage: .Vertex,
+        workgroup_x: 1, workgroup_y: 1, workgroup_z: 1,
+        param_count: 1,
+        locals: [
+            ir.IrLocal { name: "v", ty: ir.TY_VEC3, is_param: true, is_mut: false, io: ast.IoAttr::empty() },
+        ],
+        ret_ty: ir.TY_VEC3,
+        ret_io: ast.IoAttr::empty(),
+        body: id_blk0,
+    })
+
+    // Vertex func 1: @vertex fn vs_main(@location(0) pos: vec3, @builtin(vertex_index) vid: u32) -> VsOut
+    mut e_p := ir.IrExpr::empty(.LocalRef, ir.TY_VEC3, sp)
+    e_p.local_id = 0
+    id_p := m.add_expr(move e_p)
+
+    mut e_call := ir.IrExpr::empty(.CallUser, ir.TY_VEC3, sp)
+    e_call.func_id = 0
+    e_call.args = [id_p]
+    id_call := m.add_expr(move e_call)
+
+    mut e_one := ir.IrExpr::empty(.FloatLit, ir.TY_F32, sp)
+    e_one.float_val = 1.0
+    id_one := m.add_expr(move e_one)
+
+    mut e_pos4 := ir.IrExpr::empty(.Construct, ir.TY_VEC4, sp)
+    e_pos4.args = [id_call, id_one]
+    id_pos4 := m.add_expr(move e_pos4)
+
+    mut e_vid := ir.IrExpr::empty(.LocalRef, ir.TY_U32, sp)
+    e_vid.local_id = 1
+    id_vid := m.add_expr(move e_vid)
+
+    mut e_out := ir.IrExpr::empty(.Construct, vs_out_ty_id, sp)
+    e_out.args = [id_pos4, id_p, id_vid]
+    id_out := m.add_expr(move e_out)
+
+    mut s_ret1 := ir.IrStmt::empty(.Return, sp)
+    s_ret1.expr = id_out
+    id_ret1 := m.add_stmt(move s_ret1)
+
+    mut s_blk1 := ir.IrStmt::empty(.Block, sp)
+    s_blk1.stmts = [id_ret1]
+    id_blk1 := m.add_stmt(move s_blk1)
+
+    m.funcs.push(ir.IrFunc {
+        name: "vs_main",
+        is_entry: true,
+        stage: .Vertex,
+        workgroup_x: 1, workgroup_y: 1, workgroup_z: 1,
+        param_count: 2,
+        locals: [
+            ir.IrLocal {
+                name: "pos", ty: ir.TY_VEC3, is_param: true, is_mut: false,
+                io: ast.IoAttr { has_location: true, location: 0, builtin: .None, flat: false },
+            },
+            ir.IrLocal {
+                name: "vid", ty: ir.TY_U32, is_param: true, is_mut: false,
+                io: ast.IoAttr { has_location: false, location: 0, builtin: .VertexIndex, flat: false },
+            },
+        ],
+        ret_ty: vs_out_ty_id,
+        ret_io: ast.IoAttr::empty(),
+        body: id_blk1,
+    })
+
+    // Fragment func 2: @fragment fn fs_main(in: VsOut) -> @location(0) vec4
+    mut e_in := ir.IrExpr::empty(.LocalRef, vs_out_ty_id, sp)
+    e_in.local_id = 0
+    id_in := m.add_expr(move e_in)
+
+    mut e_col := ir.IrExpr::empty(.FieldAccess, ir.TY_VEC3, sp)
+    e_col.lhs = id_in
+    e_col.field_idx = 1
+    id_col := m.add_expr(move e_col)
+
+    mut e_alpha := ir.IrExpr::empty(.FloatLit, ir.TY_F32, sp)
+    e_alpha.float_val = 1.0
+    id_alpha := m.add_expr(move e_alpha)
+
+    mut e_rgba := ir.IrExpr::empty(.Construct, ir.TY_VEC4, sp)
+    e_rgba.args = [id_col, id_alpha]
+    id_rgba := m.add_expr(move e_rgba)
+
+    mut s_ret2 := ir.IrStmt::empty(.Return, sp)
+    s_ret2.expr = id_rgba
+    id_ret2 := m.add_stmt(move s_ret2)
+
+    mut s_blk2 := ir.IrStmt::empty(.Block, sp)
+    s_blk2.stmts = [id_ret2]
+    id_blk2 := m.add_stmt(move s_blk2)
+
+    m.funcs.push(ir.IrFunc {
+        name: "fs_main",
+        is_entry: true,
+        stage: .Fragment,
+        workgroup_x: 1, workgroup_y: 1, workgroup_z: 1,
+        param_count: 1,
+        locals: [
+            ir.IrLocal { name: "in", ty: vs_out_ty_id, is_param: true, is_mut: false, io: ast.IoAttr::empty() },
+        ],
+        ret_ty: ir.TY_VEC4,
+        ret_io: ast.IoAttr { has_location: true, location: 0, builtin: .None, flat: false },
+        body: id_blk2,
+    })
+
+    res := emit_module(&m)
+    match res {
+        .Ok(code) => {
+            assert(str_contains(code, "#include <metal_stdlib>"))
+            assert(str_contains(code, "using namespace metal;"))
+            assert(str_contains(code, "uint id [[user(loc1)]] [[flat]];"))
+            assert(str_contains(code, "float3 apply_scale(float3 v, constant Push& push)"))
+            assert(str_contains(code, "constant Push& push [[buffer(30)]]"))
+            assert(str_contains(code, "apply_scale(pos, push)"))
+            assert(str_contains(code, "float3 pos [[attribute(0)]];"))
+            assert(str_contains(code, "fragment float4 fs_main(VsOut in [[stage_in]])"))
+        },
+        .Err(_err) => {
+            assert(false)
+        },
+    }
+}
+
+@test
+fn test_emit_compute_storage_textures() {
+    mut m := ir.Module::new()
+    sp := tok.Span::zero()
+
+    m.globals.push(ir.IrGlobal {
+        name: "src_tex", storage: .StorageTexRead, set: 0, binding: 0,
+        ty: ir.TY_STORAGE_TEX, is_runtime_array_buffer: false,
+    })
+    m.globals.push(ir.IrGlobal {
+        name: "dst_tex", storage: .StorageTexWrite, set: 0, binding: 1,
+        ty: ir.TY_STORAGE_TEX, is_runtime_array_buffer: false,
+    })
+
+    // Build: let sz = tex_size(src_tex); let c = tex_load(src_tex, gid.xy); tex_store(dst_tex, gid.xy, c);
+    mut e_src := ir.IrExpr::empty(.GlobalRef, ir.TY_STORAGE_TEX, sp)
+    e_src.global_id = 0
+    id_src := m.add_expr(move e_src)
+
+    mut e_dst := ir.IrExpr::empty(.GlobalRef, ir.TY_STORAGE_TEX, sp)
+    e_dst.global_id = 1
+    id_dst := m.add_expr(move e_dst)
+
+    mut e_gid := ir.IrExpr::empty(.LocalRef, ir.TY_UVEC3, sp)
+    e_gid.local_id = 0
+    id_gid := m.add_expr(move e_gid)
+
+    mut e_xy := ir.IrExpr::empty(.Swizzle, ir.TY_UVEC2, sp)
+    e_xy.lhs = id_gid
+    e_xy.swizzle_len = 2
+    e_xy.sw0 = 0
+    e_xy.sw1 = 1
+    id_xy := m.add_expr(move e_xy)
+
+    mut e_sz := ir.IrExpr::empty(.CallBuiltin, ir.TY_UVEC2, sp)
+    e_sz.builtin_fn = .TexSize
+    e_sz.args = [id_src]
+    id_sz := m.add_expr(move e_sz)
+
+    mut s_init_sz := ir.IrStmt::empty(.LocalInit, sp)
+    s_init_sz.local_id = 1
+    s_init_sz.expr = id_sz
+    id_init_sz := m.add_stmt(move s_init_sz)
+
+    mut e_load := ir.IrExpr::empty(.CallBuiltin, ir.TY_VEC4, sp)
+    e_load.builtin_fn = .TexLoad
+    e_load.args = [id_src, id_xy]
+    id_load := m.add_expr(move e_load)
+
+    mut s_init_c := ir.IrStmt::empty(.LocalInit, sp)
+    s_init_c.local_id = 2
+    s_init_c.expr = id_load
+    id_init_c := m.add_stmt(move s_init_c)
+
+    mut e_c := ir.IrExpr::empty(.LocalRef, ir.TY_VEC4, sp)
+    e_c.local_id = 2
+    id_c := m.add_expr(move e_c)
+
+    mut e_store := ir.IrExpr::empty(.CallBuiltin, ir.TY_VOID, sp)
+    e_store.builtin_fn = .TexStore
+    e_store.args = [id_dst, id_xy, id_c]
+    id_store := m.add_expr(move e_store)
+
+    mut s_store := ir.IrStmt::empty(.ExprStmt, sp)
+    s_store.expr = id_store
+    id_store_stmt := m.add_stmt(move s_store)
+
+    mut s_blk := ir.IrStmt::empty(.Block, sp)
+    s_blk.stmts = [id_init_sz, id_init_c, id_store_stmt]
+    id_blk := m.add_stmt(move s_blk)
+
+    m.funcs.push(ir.IrFunc {
+        name: "cs_copy",
+        is_entry: true,
+        stage: .Compute,
+        workgroup_x: 8, workgroup_y: 8, workgroup_z: 1,
+        param_count: 1,
+        locals: [
+            ir.IrLocal {
+                name: "gid", ty: ir.TY_UVEC3, is_param: true, is_mut: false,
+                io: ast.IoAttr { has_location: false, location: 0, builtin: .GlobalInvocationId, flat: false },
+            },
+            ir.IrLocal { name: "sz", ty: ir.TY_UVEC2, is_param: false, is_mut: false, io: ast.IoAttr::empty() },
+            ir.IrLocal { name: "c", ty: ir.TY_VEC4, is_param: false, is_mut: false, io: ast.IoAttr::empty() },
+        ],
+        ret_ty: ir.TY_VOID,
+        ret_io: ast.IoAttr::empty(),
+        body: id_blk,
+    })
+
+    res := emit_module(&m)
+    match res {
+        .Ok(code) => {
+            assert(str_contains(code, "kernel void cs_copy("))
+            assert(str_contains(code, "uint3 gid [[thread_position_in_grid]]"))
+            assert(str_contains(code, "texture2d<float, access::read> src_tex [[texture(0)]]"))
+            assert(str_contains(code, "texture2d<float, access::write> dst_tex [[texture(1)]]"))
+            assert(str_contains(code, "uint2(src_tex.get_width(), src_tex.get_height())"))
+            assert(str_contains(code, "src_tex.read(uint2(gid.xy))"))
+            assert(str_contains(code, "dst_tex.write(c, uint2(gid.xy))"))
+        },
+        .Err(_err) => {
+            assert(false)
+        },
+    }
+}
+
+@test
+fn test_emit_builtins_loops_arrays_and_floats() {
+    assert(format_float(0.0) == "0.0f")
+    assert(format_float(1.0) == "1.0f")
+    assert(format_float(-2.5) == "-2.5f")
+
+    mut m := ir.Module::new()
+    sp := tok.Span::zero()
+
+    arr4_ty := m.intern_fixed_array(ir.TY_F32, 4)
+
+    // Struct KernelData { weights: [f32; 4] }
+    kd_ty := i32(m.types.len)
+    m.types.push(ir.TypeInfo {
+        kind: .Struct, elem_ty: ir.INVALID_ID, count: 0, struct_id: 0,
+        size_bytes: 16, align_bytes: 4, stride_bytes: 0,
+    })
+    m.structs.push(ir.IrStruct {
+        name: "KernelData",
+        fields: [
+            ir.IrStructField { name: "weights", ty: arr4_ty, offset: 0, io: ast.IoAttr::empty() },
+        ],
+        size_bytes: 16, align_bytes: 4, type_id: kd_ty,
+    })
+
+    // Globals: uniform kd, texture2d tex, sampler samp
+    m.globals.push(ir.IrGlobal {
+        name: "kd", storage: .Uniform, set: 0, binding: 0, ty: kd_ty, is_runtime_array_buffer: false,
+    })
+    m.globals.push(ir.IrGlobal {
+        name: "tex", storage: .Texture, set: 0, binding: 1, ty: ir.TY_TEXTURE2D, is_runtime_array_buffer: false,
+    })
+    m.globals.push(ir.IrGlobal {
+        name: "samp", storage: .Sampler, set: 0, binding: 2, ty: ir.TY_SAMPLER, is_runtime_array_buffer: false,
+    })
+
+    // Fragment entry using for-loop (While with continue_stmt), sample_lod, rsqrt, dfdx, select_expr, discard, local fixed array
+    mut e_i0 := ir.IrExpr::empty(.IntLit, ir.TY_I32, sp)
+    e_i0.int_val = 0
+    id_i0 := m.add_expr(move e_i0)
+
+    mut s_init_i := ir.IrStmt::empty(.LocalInit, sp)
+    s_init_i.local_id = 1
+    s_init_i.expr = id_i0
+    id_init_i := m.add_stmt(move s_init_i)
+
+    mut e_i_ref := ir.IrExpr::empty(.LocalRef, ir.TY_I32, sp)
+    e_i_ref.local_id = 1
+    id_i_ref := m.add_expr(move e_i_ref)
+
+    mut e_four := ir.IrExpr::empty(.IntLit, ir.TY_I32, sp)
+    e_four.int_val = 4
+    id_four := m.add_expr(move e_four)
+
+    mut e_cond := ir.IrExpr::empty(.Binary, ir.TY_BOOL, sp)
+    e_cond.bin_op = .Lt
+    e_cond.lhs = id_i_ref
+    e_cond.rhs = id_four
+    id_cond := m.add_expr(move e_cond)
+
+    mut e_one_i := ir.IrExpr::empty(.IntLit, ir.TY_I32, sp)
+    e_one_i.int_val = 1
+    id_one_i := m.add_expr(move e_one_i)
+
+    mut e_inc := ir.IrExpr::empty(.Binary, ir.TY_I32, sp)
+    e_inc.bin_op = .Add
+    e_inc.lhs = id_i_ref
+    e_inc.rhs = id_one_i
+    id_inc := m.add_expr(move e_inc)
+
+    mut s_step := ir.IrStmt::empty(.Store, sp)
+    s_step.target_expr = id_i_ref
+    s_step.expr = id_inc
+    id_step := m.add_stmt(move s_step)
+
+    mut s_body := ir.IrStmt::empty(.Block, sp)
+    s_body.stmts = []
+    id_body := m.add_stmt(move s_body)
+
+    mut s_while := ir.IrStmt::empty(.While, sp)
+    s_while.expr = id_cond
+    s_while.then_stmt = id_body
+    s_while.continue_stmt = id_step
+    id_while := m.add_stmt(move s_while)
+
+    mut s_arr := ir.IrStmt::empty(.LocalInit, sp)
+    s_arr.local_id = 2
+    s_arr.expr = ir.INVALID_ID
+    id_arr := m.add_stmt(move s_arr)
+
+    mut e_tex := ir.IrExpr::empty(.GlobalRef, ir.TY_TEXTURE2D, sp)
+    e_tex.global_id = 1
+    id_tex := m.add_expr(move e_tex)
+
+    mut e_samp := ir.IrExpr::empty(.GlobalRef, ir.TY_SAMPLER, sp)
+    e_samp.global_id = 2
+    id_samp := m.add_expr(move e_samp)
+
+    mut e_uv := ir.IrExpr::empty(.LocalRef, ir.TY_VEC2, sp)
+    e_uv.local_id = 0
+    id_uv := m.add_expr(move e_uv)
+
+    mut e_zero_f := ir.IrExpr::empty(.FloatLit, ir.TY_F32, sp)
+    e_zero_f.float_val = 0.0
+    id_zero_f := m.add_expr(move e_zero_f)
+
+    mut e_slod := ir.IrExpr::empty(.CallBuiltin, ir.TY_VEC4, sp)
+    e_slod.builtin_fn = .SampleLod
+    e_slod.args = [id_tex, id_samp, id_uv, id_zero_f]
+    id_slod := m.add_expr(move e_slod)
+
+    mut e_rsqrt := ir.IrExpr::empty(.CallBuiltin, ir.TY_F32, sp)
+    e_rsqrt.builtin_fn = .InverseSqrt
+    e_rsqrt.args = [id_zero_f]
+    id_rsqrt := m.add_expr(move e_rsqrt)
+
+    mut e_dx := ir.IrExpr::empty(.CallBuiltin, ir.TY_F32, sp)
+    e_dx.builtin_fn = .Dpdx
+    e_dx.args = [id_rsqrt]
+    id_dx := m.add_expr(move e_dx)
+
+    mut e_cond_b := ir.IrExpr::empty(.BoolLit, ir.TY_BOOL, sp)
+    e_cond_b.bool_val = false
+    id_cond_b := m.add_expr(move e_cond_b)
+
+    mut e_sel := ir.IrExpr::empty(.SelectExpr, ir.TY_F32, sp)
+    e_sel.lhs = id_cond_b
+    e_sel.rhs = id_dx
+    e_sel.extra = id_zero_f
+    id_sel := m.add_expr(move e_sel)
+
+    mut s_sel_stmt := ir.IrStmt::empty(.ExprStmt, sp)
+    s_sel_stmt.expr = id_sel
+    id_sel_stmt := m.add_stmt(move s_sel_stmt)
+
+    mut s_disc := ir.IrStmt::empty(.Discard, sp)
+    id_disc := m.add_stmt(move s_disc)
+
+    mut s_if := ir.IrStmt::empty(.If, sp)
+    s_if.expr = id_cond_b
+    s_if.then_stmt = id_disc
+    id_if := m.add_stmt(move s_if)
+
+    mut s_ret := ir.IrStmt::empty(.Return, sp)
+    s_ret.expr = id_slod
+    id_ret := m.add_stmt(move s_ret)
+
+    mut s_top := ir.IrStmt::empty(.Block, sp)
+    s_top.stmts = [id_init_i, id_while, id_arr, id_sel_stmt, id_if, id_ret]
+    id_top := m.add_stmt(move s_top)
+
+    m.funcs.push(ir.IrFunc {
+        name: "fs_test",
+        is_entry: true,
+        stage: .Fragment,
+        workgroup_x: 1, workgroup_y: 1, workgroup_z: 1,
+        param_count: 1,
+        locals: [
+            ir.IrLocal {
+                name: "uv", ty: ir.TY_VEC2, is_param: true, is_mut: false,
+                io: ast.IoAttr { has_location: true, location: 0, builtin: .None, flat: false },
+            },
+            ir.IrLocal { name: "i", ty: ir.TY_I32, is_param: false, is_mut: true, io: ast.IoAttr::empty() },
+            ir.IrLocal { name: "arr", ty: arr4_ty, is_param: false, is_mut: true, io: ast.IoAttr::empty() },
+        ],
+        ret_ty: ir.TY_VEC4,
+        ret_io: ast.IoAttr { has_location: true, location: 0, builtin: .None, flat: false },
+        body: id_top,
+    })
+
+    res := emit_module(&m)
+    match res {
+        .Ok(code) => {
+            assert(str_contains(code, "float weights[4];"))
+            assert(str_contains(code, "float arr[4] = {};"))
+            assert(str_contains(code, "for (; (i < 4); i = (i + 1))"))
+            assert(str_contains(code, "tex.sample(samp, uv, level(0.0f))"))
+            assert(str_contains(code, "((false) ? (dfdx(rsqrt(0.0f))) : (0.0f));"))
+            assert(str_contains(code, "discard_fragment();"))
+        },
+        .Err(_err) => {
+            assert(false)
+        },
+    }
+}
