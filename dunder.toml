@@ -1,4 +1,4 @@
 name = "prisma"
-version = "0.1.0"
+version = "0.1.1"
 root = "src/lib.ddr"
 test_root = "tests/suite.ddr"

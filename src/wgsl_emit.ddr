@@ -578,9 +578,34 @@ fn emit_stmt(em: &mut WgslEmitter, m: &ir.Module, fi: i32, sid: ir.IrStmtId) -> 
             .Ok(true)
         },
         .Store => {
-            lhs := emit_expr(em, m, fi, s.target_expr)?
+            te := &m.exprs[s.target_expr]
             rhs := emit_expr(em, m, fi, s.expr)?
-            em.writeln(f"{lhs} = {rhs};")
+            if te.kind == .Swizzle && te.swizzle_len > 1 {
+                // WGSL 1.0 forbids assigning to multi-component swizzles (e.g. `v.xyz = rhs;`).
+                // Desugar into a single-evaluation scoped block of legal single-component stores.
+                base := emit_expr(em, m, fi, te.lhs)?
+                mut parts := f"{{ let _sw_v = {rhs}; "
+                if te.swizzle_len >= 1 {
+                    c0 := swizzle_char(te.sw0)
+                    parts = parts + f"{base}.{c0} = _sw_v.x; "
+                }
+                if te.swizzle_len >= 2 {
+                    c1 := swizzle_char(te.sw1)
+                    parts = parts + f"{base}.{c1} = _sw_v.y; "
+                }
+                if te.swizzle_len >= 3 {
+                    c2 := swizzle_char(te.sw2)
+                    parts = parts + f"{base}.{c2} = _sw_v.z; "
+                }
+                if te.swizzle_len >= 4 {
+                    c3 := swizzle_char(te.sw3)
+                    parts = parts + f"{base}.{c3} = _sw_v.w; "
+                }
+                em.writeln(parts + "}")
+            } else {
+                lhs := emit_expr(em, m, fi, s.target_expr)?
+                em.writeln(f"{lhs} = {rhs};")
+            }
             .Ok(true)
         },
         .ExprStmt => {
@@ -684,6 +709,25 @@ fn emit_else_if(em: &mut WgslEmitter, m: &ir.Module, fi: i32, sid: ir.IrStmtId) 
     .Ok(true)
 }
 
+fn is_wgsl_reserved(name: &string) -> bool {
+    name == "ref" || name == "mod" || name == "filter" || name == "set" ||
+        name == "target" || name == "self" || name == "union" || name == "type" ||
+        name == "alias" || name == "bitcast" || name == "case" || name == "default" ||
+        name == "diagnostic" || name == "enable" || name == "override" || name == "requires" ||
+        name == "switch" || name == "as" || name == "cast" || name == "class" ||
+        name == "do" || name == "enum" || name == "export" || name == "extern" ||
+        name == "final" || name == "from" || name == "get" || name == "goto" ||
+        name == "impl" || name == "import" || name == "inline" || name == "interface" ||
+        name == "layout" || name == "macro" || name == "match" || name == "move" ||
+        name == "mut" || name == "new" || name == "nil" || name == "null" ||
+        name == "of" || name == "package" || name == "pass" || name == "priv" ||
+        name == "pub" || name == "readonly" || name == "shared" || name == "sizeof" ||
+        name == "smooth" || name == "static" || name == "std" || name == "super" ||
+        name == "this" || name == "trait" || name == "try" || name == "unsafe" ||
+        name == "use" || name == "using" || name == "virtual" || name == "where" ||
+        name == "with" || name == "writeonly" || name == "yield"
+}
+
 fn build_local_names(m: &ir.Module, fi: i32) -> []string {
     f := &m.funcs[fi]
     mut names: []string = []
@@ -697,11 +741,13 @@ fn build_local_names(m: &ir.Module, fi: i32) -> []string {
     }
     for li in 0..i32(f.locals.len) {
         base := f.locals[li].name.clone()
-        mut collides := false
-        for ui in 0..i32(used.len) {
-            if used[ui] == base {
-                collides = true
-                break
+        mut collides := is_wgsl_reserved(&base)
+        if !collides {
+            for ui in 0..i32(used.len) {
+                if used[ui] == base {
+                    collides = true
+                    break
+                }
             }
         }
         chosen := if collides { f"{base}_{li}" } else { base }
@@ -1504,5 +1550,72 @@ fn test_wgsl_select_order_builtins_loops_and_arrays() {
         .Err(_err) => {
             assert(false)
         },
+    }
+}
+
+@test
+fn test_wgsl_multi_component_swizzle_write_and_reserved_names() {
+    mut m := ir.Module::new()
+    sp := tok.Span::zero()
+
+    mut e_c := ir.IrExpr::empty(.LocalRef, ir.TY_VEC4, sp)
+    e_c.local_id = 0
+    id_c := m.add_expr(move e_c)
+
+    mut e_sw := ir.IrExpr::empty(.Swizzle, ir.TY_VEC3, sp)
+    e_sw.lhs = id_c
+    e_sw.swizzle_len = 3
+    e_sw.sw0 = 0
+    e_sw.sw1 = 1
+    e_sw.sw2 = 2
+    id_sw := m.add_expr(move e_sw)
+
+    mut e_one := ir.IrExpr::empty(.FloatLit, ir.TY_F32, sp)
+    e_one.float_val = 1.0
+    id_one := m.add_expr(move e_one)
+
+    mut e_vec3 := ir.IrExpr::empty(.Construct, ir.TY_VEC3, sp)
+    e_vec3.args = [id_one, id_one, id_one]
+    id_vec3 := m.add_expr(move e_vec3)
+
+    mut s_init := ir.IrStmt::empty(.LocalInit, sp)
+    s_init.local_id = 0
+    id_init := m.add_stmt(move s_init)
+
+    mut s_store := ir.IrStmt::empty(.Store, sp)
+    s_store.target_expr = id_sw
+    s_store.expr = id_vec3
+    id_store := m.add_stmt(move s_store)
+
+    mut s_ret := ir.IrStmt::empty(.Return, sp)
+    s_ret.expr = id_c
+    id_ret := m.add_stmt(move s_ret)
+
+    mut s_top := ir.IrStmt::empty(.Block, sp)
+    s_top.stmts = [id_init, id_store, id_ret]
+    id_top := m.add_stmt(move s_top)
+
+    m.funcs.push(ir.IrFunc {
+        name: "fs_swizzle",
+        is_entry: true,
+        stage: .Fragment,
+        workgroup_x: 1, workgroup_y: 1, workgroup_z: 1,
+        param_count: 0,
+        locals: [
+            ir.IrLocal { name: "filter", ty: ir.TY_VEC4, is_param: false, is_mut: true, io: ast.IoAttr::empty() },
+        ],
+        ret_ty: ir.TY_VEC4,
+        ret_io: ast.IoAttr { has_location: true, location: 0, builtin: .None, flat: false },
+        body: id_top,
+    })
+
+    res := emit_module(&m)
+    match res {
+        .Ok(code) => {
+            assert(str_contains(code, "var filter_0: vec4<f32>;"))
+            assert(!str_contains(code, ".xyz ="))
+            assert(str_contains(code, "filter_0.x = _sw_v.x; filter_0.y = _sw_v.y; filter_0.z = _sw_v.z;"))
+        },
+        .Err(_) => assert(false),
     }
 }
